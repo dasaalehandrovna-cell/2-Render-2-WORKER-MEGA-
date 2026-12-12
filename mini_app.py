@@ -1,0 +1,897 @@
+"""Opt-in Telegram Web App, same ledger, no browser-held business cache or bot token."""
+import hashlib
+import hmac
+import json
+import os
+import re
+import time
+import secrets
+from contextvars import ContextVar
+from collections import Counter
+from datetime import date
+from pathlib import Path
+from urllib.parse import parse_qsl, urlsplit
+
+LABEL='📱 Mini App'
+OPEN_LABEL='📱 Открыть Mini App'
+
+
+def url(bot):
+    base=(bot.PUBLIC_URL or os.getenv('RENDER_EXTERNAL_URL','')).rstrip('/')
+    try:
+        parsed=urlsplit(base)
+        if parsed.scheme=='https' and parsed.hostname and not (parsed.username or parsed.password or parsed.query or parsed.fragment) and parsed.path in ('','/'):
+            return base+'/mini'
+    except ValueError:pass
+    return ''
+
+
+def launch(bot,cid,uid):
+    if int(cid)!=int(uid) or int(cid)<=0:
+        return bot.safe_call('sendMessage',{'chat_id':cid,'text':'Откройте личный чат с ботом и отправьте /app. В приложении доступны ваши подключённые группы.'})
+    address=url(bot)
+    if not address:return bot.safe_call('sendMessage',{'chat_id':cid,'text':'Mini App выключен или не настроен HTTPS-адрес. Проверьте HTTPS-адрес сервиса.'})
+    return bot.safe_call('sendMessage',{'chat_id':cid,'text':'📱 Переправа · Mini App','reply_markup':{'keyboard':[[{'text':OPEN_LABEL,'web_app':{'url':address}}]],'resize_keyboard':True,'is_persistent':True}})
+
+
+def authenticate(raw,token,now=None):
+    if not token or not isinstance(raw,str) or not 0<len(raw)<=8192:raise PermissionError('Откройте приложение из Telegram.')
+    try:
+        pairs=parse_qsl(raw,keep_blank_values=True,strict_parsing=True,max_num_fields=32)
+        fields=dict(pairs)
+        if len(fields)!=len(pairs):raise ValueError()
+        supplied=fields.pop('hash')
+        if not re.fullmatch('[0-9a-f]{64}',supplied):raise ValueError()
+        secret=hmac.digest(b'WebAppData',token.encode(),'sha256')
+        check='\n'.join(k+'='+v for k,v in sorted(fields.items()))
+        if not hmac.compare_digest(hmac.new(secret,check.encode(),hashlib.sha256).hexdigest(),supplied):raise ValueError()
+        age=(time.time() if now is None else now)-int(fields['auth_date'])
+        if not -30<=age<=3600:raise ValueError()
+        user=json.loads(fields['user']);uid=user['id']
+        if type(uid) is not int or not 0<uid<2**52 or user.get('is_bot'):raise ValueError()
+        return uid
+    except (ValueError,KeyError,TypeError,OverflowError,AttributeError):raise PermissionError('Сеанс Telegram недействителен или истёк. Откройте приложение заново.') from None
+
+
+def allowed(bot,uid,cid):
+    # Never expose the service owner's forwarding catalogue as finance access.
+    if not bot.tenant_rules(uid).account_started():return False
+    if cid==uid:return True
+    return cid<0 and bot.can_manage(cid,uid,'group')
+
+
+def is_owner(bot,uid):
+    return bool(bot.system_owner(uid)) if hasattr(bot,'system_owner') else uid==bot.OWNER_ID
+
+
+def scope_id(bot,cid):
+    return bot.STORE.finance_id(cid)
+
+
+def restore_scope_busy(bot,cid):
+    # A restore of all chats still blocks all writes. A personal restore only
+    # affects its physical business scope, including both unified owners.
+    if any(j.get('scope')=='all' for j in getattr(bot,'RESTORE_ACTIVE_JOBS',{}).copy().values()):return True
+    target=scope_id(bot,cid)
+    return any(busy==cid or scope_id(bot,busy)==target for busy in bot.RESTORE_BUSY.copy())
+
+
+def data(bot,uid,payload):
+    from storage import BUSINESS_SCOPE
+    if not isinstance(payload,dict):raise ValueError('Некорректный запрос')
+    cid=int(payload.get('chat',uid))
+    token=BUSINESS_SCOPE.set((bot.STORE,cid,scope_id(bot,cid)))
+    begun=time.perf_counter();failed=False
+    try:return _data(bot,uid,payload)
+    except Exception:failed=True;raise
+    finally:
+        from mini_diag import sample
+        sample('api',(time.perf_counter()-begun)*1000,failed);BUSINESS_SCOPE.reset(token)
+
+
+def _data(bot,uid,payload):
+    if not isinstance(payload,dict):raise ValueError('Некорректный запрос')
+    action=payload.get('action')
+    rules=bot.tenant_rules(uid)
+    if not rules.account_started() and rules.remember(uid,str(uid),'private'):bot.MEGA.mark_dirty()
+    if not allowed(bot,uid,uid):raise PermissionError('Нет доступа к аккаунту.')
+    if action=='chats':
+        chats=[{'id':str(uid),'title':'Личный чат'}]
+        for item in {int(x['chat_id']):x for account in (bot.system_owner_ids() if is_owner(bot,uid) and hasattr(bot,'system_owner_ids') else {uid}) for x in bot.tenant_rules(account).known_chats()}.values():
+            cid=int(item['chat_id'])
+            if item['chat_type'] in ('group','supergroup') and allowed(bot,uid,cid):
+                chats.append({'id':str(cid),'title':str(item['title'])[:160]})
+        return {'chats':chats,'today':bot.today(),'owner_scope':{'available':is_owner(bot,uid) and uid!=bot.OWNER_ID,'shared':scope_id(bot,uid)!=uid,'id':str(scope_id(bot,uid))}}
+    cid=int(payload.get('chat',uid))
+    if not allowed(bot,uid,cid):raise PermissionError('Нет доступа к этому чату.')
+    if restore_scope_busy(bot,cid):raise RuntimeError('Восстановление базы. Повторите позже.')
+    if payload.get('business_scope') is not None and str(payload['business_scope'])!=str(scope_id(bot,cid)):
+        raise ValueError('Контур изменился. Откройте приложение заново.')
+    if action=='diagnostics':
+        if cid!=uid or not is_owner(bot,uid):raise PermissionError('Только владелец.')
+        import mini_diag
+        if 'mode' in payload:mini_diag.set_mode(payload['mode'],payload.get('minutes',0))
+        return mini_diag.status()
+    if action=='owner_scope_set':
+        if cid!=uid or not is_owner(bot,uid) or uid==bot.OWNER_ID:raise PermissionError('Только дополнительный владелец.')
+        enabled=payload.get('enabled')
+        if type(enabled) is not bool:raise ValueError('Неверный режим')
+        if str(payload.get('expected'))!=str(scope_id(bot,cid)):raise ValueError('Контур изменился. Обновите приложение.')
+        if cid in bot.RESTORE_PENDING:raise ValueError('Сначала отмените восстановление.')
+        bot.set_screen(cid,'business_modes')
+        bot._switch_owner_scope(cid,uid,bot.OWNER_SHARED_ON if enabled else bot.OWNER_SHARED_OFF)
+        return {'notice':'Контур изменён. Откройте приложение заново.','reload':True}
+    if action!='day':
+        if action not in FULL_ACTIONS:raise ValueError('Неизвестное действие')
+        from fast_engine import TIMEOUT_CONTEXT
+        token=TIMEOUT_CONTEXT.set((cid,bot.STORE.timers(cid)))
+        try:return full_data(bot,uid,payload,cid)
+        finally:TIMEOUT_CONTEXT.reset(token)
+    day=date.fromisoformat(str(payload.get('day') or bot.today())).isoformat()
+    currency=str(payload.get('currency') or '')
+    page=payload.get('page',0)
+    if type(page) is not int or not 0<=page<=10000:raise ValueError('Неверная страница')
+    # Bounded page, no all-ledger load, and no Telegram call on navigation.
+    currency,codes,summary,count,rows,more=bot.STORE.mini_day(cid,day,currency,page=page)
+    return {'chat':str(cid),'day':day,'currency':currency,'currencies':codes,'page':page,'more':more,
+            'summary':{k:str(v) for k,v in summary.items()},'count':count,
+            'rows':[{'uid':r['uid'],'revision':r['revision'],'amount':str(r['amount_minor']),
+                     'note':r['note'],'category':r['category_name'] or ('Без статьи' if r['amount_minor']<0 else ''),
+                     'number':r['month_number']} for r in rows]}
+
+
+FULL_ACTIONS=frozenset('menu_open menu_read menu_click menu_input menu_leave forward_owner_set native_picker finance_mode export open_module google google_mode google_report google_period google_repair google_display google_check google_connect_begin google_connect_finish google_disconnect forward forward_set memory settings timer preference mode interface display_setting currency_mode month articles reserve create edit delete_preview delete assign category_save category_detail reserve_enabled reserve_save reserve_delete form_begin reminder_list reminder_save reminder_state restore_apply restore_cancel restore_prepare'.split())
+
+def _integer(value,lo,hi):
+    if type(value) is not int or not lo<=value<=hi:raise ValueError('Неверное число')
+    return value
+
+
+def _day(value):
+    d=date.fromisoformat(str(value))
+    if not 2000<=d.year<=2100:raise ValueError('Дата вне диапазона')
+    return d.isoformat()
+
+
+def _tx(payload,currency):
+    from finance_parser import Transaction
+    raw=payload.get('amount');note=payload.get('note','')
+    if not isinstance(raw,str) or not re.fullmatch(r'-?\d{1,13}',raw) or not isinstance(note,str) or len(note)>1000:raise ValueError('Некорректная сумма или описание')
+    return Transaction(int(raw),currency,note.strip(),False)
+
+
+def _record(store,cid,currency,payload):
+    uid=payload.get('uid');rev=payload.get('revision')
+    if not isinstance(uid,str) or not re.fullmatch(r'[A-Za-z0-9:_-]{8,160}',uid):raise ValueError('Некорректный UID')
+    _integer(rev,1,2**53-1)
+    rec=store.transaction_by_uid(cid,uid,numbered=False)
+    if not rec or rec['currency']!=currency or rec['revision']!=rev:raise ValueError('Запись изменилась. Обновите экран.')
+    return rec
+
+
+def _ticket(bot,uid,cid,currency,rows,expires):
+    body=json.dumps([uid,cid,scope_id(bot,cid),currency,expires,[(r['uid'],r['revision'],str(r['amount_minor'])) for r in rows]],separators=(',',':'))
+    return hmac.new(hmac.digest(b'MiniAppDelete',bot.BOT_TOKEN.encode(),'sha256'),body.encode(),'sha256').hexdigest()
+
+
+def _readable(text):
+    # Telegram HTML is not injected into the browser DOM.
+    from html import unescape
+    return unescape(re.sub(r'</?(?:b|i|code|pre|u|s|strong|em|a)(?:\s[^>]*)?>','',str(text)))
+
+
+# Web form deadlines are signed, not stored as one timer/thread per user.
+FORM_KINDS={'create':'edit','edit':'edit','assign':'category','category_save':'category',
+            'reserve_save':'reserve','reserve_delete':'reserve','forward_set':'forward','forward_owner_set':'forward',
+            'reminder_save':'reminder','reminder_state':'reminder','google_period':'dates',
+            'google_connect_finish':'dates','google_disconnect':'dates','restore_apply':'restore','restore_prepare':'restore'}
+
+
+def _signed(bot,domain,fields):
+    return hmac.new(hmac.digest(domain,bot.BOT_TOKEN.encode(),'sha256'),json.dumps(fields,separators=(',',':'),ensure_ascii=False).encode(),'sha256').hexdigest()
+
+
+def form_begin(bot,uid,cid,kind):
+    if kind not in set(FORM_KINDS.values()):raise ValueError('Неизвестная форма')
+    ttl=bot.STORE.timers(cid)[kind];expires=int(time.time())+ttl if ttl else 0
+    return {'kind':kind,'expires':expires,'form_ticket':_signed(bot,b'MiniAppForm',[uid,cid,scope_id(bot,cid),kind,expires])}
+
+
+def check_form(bot,uid,cid,p):
+    kind=FORM_KINDS.get(p['action'])
+    if not kind:return
+    expires=p.get('form_expires');ticket=p.get('form_ticket')
+    if type(expires) is not int or (expires and expires<=time.time()) or not isinstance(ticket,str) or not hmac.compare_digest(ticket,_signed(bot,b'MiniAppForm',[uid,cid,scope_id(bot,cid),kind,expires])):
+        raise ValueError('Форма истекла. Откройте её заново.')
+
+
+def routed_create(bot,rules,uid,cid,key,day,tx,routes):
+    """One durable receipt, genuine Telegram source ID, no fake webhook or retry after unknown send."""
+    from finance_business import canonical_finance_text
+    from render_memory import capacity_available
+    if not capacity_available():raise RuntimeError('Сервер занят')
+    engine=bot.chat_engine(cid)
+    if engine is None:raise RuntimeError('Движок пересылки недоступен')
+    identity='web_create:'+str(uid)+':'+key
+    fingerprint=hashlib.sha256(json.dumps([day,tx.currency,tx.amount_minor,tx.note],ensure_ascii=False,separators=(',',':')).encode()).hexdigest()
+    with rules.connection(cid) as db:
+        created=db.execute('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO NOTHING',(identity,json.dumps({'fingerprint':fingerprint,'mid':0}))).rowcount
+        receipt=json.loads(db.execute('SELECT value FROM settings WHERE key=?',(identity,)).fetchone()[0])
+    if receipt['fingerprint']!=fingerprint:raise ValueError('ID операции уже использован с другими данными.')
+    if receipt.get('done'):return {'notice':'Операция уже принята.'}
+    mid=receipt['mid']
+    if not mid:
+        if not created:raise ValueError('Исход отправки не подтверждён. Проверьте чат перед повтором.')
+        bot.MEGA.mark_dirty()
+        sent=bot.TG.call('sendMessage',{'chat_id':cid,'text':canonical_finance_text([tx])},timeout=8)
+        mid=int(sent['message_id'])
+        if mid<=0:raise RuntimeError('Telegram не подтвердил сообщение')
+        receipt['mid']=mid
+        with rules.connection(cid) as db:db.execute('UPDATE settings SET value=? WHERE key=?',(json.dumps(receipt),identity))
+        bot.MEGA.mark_dirty()
+    event=f'tg:{cid}:{mid}'
+    bot.STORE.add_transaction(cid,event,day,tx,mid)
+    bot.MEGA.mark_dirty()
+    # Existing delivery claim and source UID logic handles retry without duplicate copies.
+    engine.schedule({'chat':{'id':cid},'message_id':mid,'text':canonical_finance_text([tx])},(tx,),day,routes=routes)
+    if hasattr(bot,'refresh_shared_peer'):bot.refresh_shared_peer(cid)
+    receipt['done']=True
+    with rules.connection(cid) as db:db.execute('UPDATE settings SET value=? WHERE key=?',(json.dumps(receipt),identity))
+    bot.MEGA.mark_dirty()
+    return {'notice':'Операция сохранена. Пересылка запущена; итог доставки проверяйте в чатах.'}
+
+
+def reminder_api(bot,uid,cid,p):
+    import reminder_bridge as bridge
+    import urllib.request
+    if not bridge.configured():raise ValueError('Сервер напоминаний не настроен')
+    action=p['action'];body={'chat':scope_id(bot,cid),'user':uid,'action':action,'targets_allowed':[x['id'] for x in bridge.target_scope(bot,cid,uid)]}
+    for k in ('id','revision','text','interval','start_date','end_date','start_hour','end_hour','targets','targets_revision','enabled','state','request_id','page'):
+        if k in p:body[k]=p[k]
+    req=urllib.request.Request(bridge.URL+'/v1/web-reminder',data=json.dumps(body,ensure_ascii=False).encode(),headers={'Content-Type':'application/json','Authorization':'Bearer '+bridge.KEY},method='POST')
+    from fast_engine import request_timeout
+    try:
+        with urllib.request.urlopen(req,timeout=request_timeout('reminder_request',default=8)) as response:result=json.load(response)
+    except __import__('urllib.error',fromlist=['HTTPError']).HTTPError as exc:
+        if exc.code==404:raise ValueError('Обновите отдельный сервер Napominalka.') from None
+        if exc.code in (400,409):raise ValueError('Напоминание изменилось или параметры неверны. Обновите список.') from None
+        raise RuntimeError('Сервер напоминаний недоступен') from None
+    if not isinstance(result,dict) or not result.get('ok'):raise RuntimeError('Ответ напоминалки не подтверждён')
+    return result
+
+
+def google_extra(bot,cid,uid,action,p):
+    import google_menu as gm
+    if cid!=uid:raise PermissionError('Google доступен в личном чате.')
+    if action=='google_display':
+        key=p.get('key');value=p.get('value');week=p.get('week')
+        bot.STORE.set_google_display(cid,key,value,week);bot.MEGA.mark_dirty();return {'notice':'Настройка Google сохранена.'}
+    if action=='google_check':
+        lane=_integer(p.get('lane'),1,2);sid=gm.target(bot,cid,lane)
+        if not sid:raise ValueError('Сначала подключите таблицу.')
+        gm._run(bot,cid,lambda:gm.gs.Client().verify(sid),'Доступ Google подтверждён.',lane=lane)
+        return {'notice':'Проверка запущена. Результат будет отправлен в чат.'}
+    if action=='google_connect_begin':
+        if is_owner(bot,uid):raise PermissionError('Таблица владельца закреплена в Mini App.')
+        import secrets
+        if not gm.gs.service_email():raise ValueError('Google не настроен системным владельцем.')
+        code='Pereprava-'+secrets.token_hex(5);expires=int(time.time())+gm.CONNECT_TTL
+        previous=bot.tenant_rules(cid).get_setting(cid,gm.KEY,'')
+        return {'code':code,'email':gm.gs.service_email(),'expires':expires,'previous':previous,'ticket':_signed(bot,b'MiniGoogle',[uid,code,expires,previous])}
+    if action=='google_connect_finish':
+        if is_owner(bot,uid):raise PermissionError('Таблица владельца закреплена в Mini App.')
+        code=p.get('code');expires=p.get('expires');ticket=p.get('ticket');previous=p.get('previous')
+        if not isinstance(previous,str) or not isinstance(code,str) or not re.fullmatch('Pereprava-[0-9a-f]{10}',code) or type(expires) is not int or expires<=time.time() or not isinstance(ticket,str) or not hmac.compare_digest(ticket,_signed(bot,b'MiniGoogle',[uid,code,expires,previous])):raise ValueError('Код подключения истёк.')
+        sid=gm.gs.sheet_id(p.get('link',''))
+        if gm.owner_reserved(sid):raise ValueError('Таблица владельца зарезервирована.')
+        gm.gs.Client().verify(sid,code)
+        rules=bot.tenant_rules(cid)
+        with rules.connection(cid) as db:
+            db.execute('BEGIN IMMEDIATE')
+            current=db.execute('SELECT value FROM settings WHERE key=?',(gm.KEY,)).fetchone()
+            if (current[0] if current else '')!=previous:raise ValueError('Привязка изменилась. Начните подключение заново.')
+            db.execute('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(gm.KEY,sid))
+        bot.MEGA.mark_dirty();return {'notice':'Таблица подключена.'}
+    if action=='google_disconnect':
+        if is_owner(bot,uid):raise PermissionError('Таблица владельца закреплена в Mini App.')
+        if cid in gm.JOBS or cid in gm.PERIOD_JOBS:raise ValueError('Дождитесь завершения запроса Google.')
+        bot.tenant_rules(cid).set_setting(cid,gm.KEY,'');bot.MEGA.mark_dirty();return {'notice':'Таблица отключена.'}
+    if action=='google_repair':
+        if not gm.mode_enabled(bot,cid,2):raise ValueError('Режим 2 выключен.')
+        sid=gm.target(bot,cid,2);start=gm.gs.period('thu',_day(p.get('day') or bot.today()))[0]
+        if not sid:raise ValueError('Сначала подключите таблицу.')
+        from google_weekly import repair_week
+        try:links=repair_week(gm.gs.Client(),bot.STORE,cid,sid,start,lambda:gm.mode_guard(bot,cid,sid,2),gm.auto.scope_for(bot,cid))
+        except gm.gs.GoogleError as exc:raise ValueError(str(exc)) from None
+        return {'notice':'Неделя проверена и обновлена. Если требовалось восстановление, старый лист сохранён в архиве.','url':links[0]}
+    if action=='google_period':
+        if not gm.mode_enabled(bot,cid,2):raise ValueError('Режим 2 выключен.')
+        sid=gm.target(bot,cid,2)
+        if not sid:raise ValueError('Сначала подключите таблицу.')
+        kind=p.get('kind');day=_day(p.get('day') or bot.today())
+        if kind=='custom':a,b=_day(p.get('start')),_day(p.get('end'))
+        elif kind in ('today','yesterday','week','thu','month','prev_month','all'):a,b=gm.choose(kind,day)
+        else:raise ValueError('Неизвестный период')
+        if a>b:raise ValueError('Неверный период')
+        style=_integer(p.get('style',0),0,20)
+        if style:
+            import google_visual
+            guard=lambda:gm.mode_guard(bot,cid,sid,2)
+            try:
+                link=google_visual.publish(gm.gs.Client(),bot.STORE,cid,sid,gm.auto.scope_for(bot,cid),kind,a,b,style,guard,bot.today())
+            except gm.gs.GoogleError as exc:raise ValueError(str(exc)) from None
+            bot.STORE.set_mode2_display(cid,'style',style);bot.MEGA.mark_dirty()
+            return {'notice':'Тест '+str(style)+' · лист обновлён.','url':link}
+        if 'style' in p:bot.STORE.set_mode2_display(cid,'style',0);bot.MEGA.mark_dirty()
+        def job():
+            from google_weekly import sync_period
+            from contextlib import closing
+            lo,hi=a,b
+            if kind=='all':
+                with closing(bot.STORE.connect(cid)) as db:lo,hi=db.execute('SELECT MIN(day_key),MAX(day_key) FROM ledger').fetchone()
+                lo,hi=lo or day,hi or day
+            guard=lambda:gm.mode_guard(bot,cid,sid,2)
+            guard();return '\n'.join(sync_period(gm.gs.Client(),bot.STORE,cid,sid,lo,hi,guard,gm.auto.scope_for(bot,cid),weekly=kind=='thu',all_data=kind=='all'))
+        gm._run(bot,cid,job,'Режим 2 · лист обновлён.',lane=2);return {'notice':'Запрос Google запущен. Ссылка будет в чате.'}
+    raise ValueError('Неизвестное действие')
+
+def _restore_root(bot):
+    from pathlib import Path
+    root=Path(bot.STORE.root)/'_mini_restore';root.mkdir(mode=0o700,exist_ok=True);return root
+
+
+def restore_access(bot,uid,cid):
+    return allowed(bot,uid,cid) or (is_owner(bot,uid) and hasattr(bot,'system_owner_ids') and cid in bot.system_owner_ids())
+
+
+def restore_preview(bot,uid,cid,token,source):
+    """Verify a compact business ZIP on disk; never install arbitrary uploaded files."""
+    import shutil, zipfile
+    from pathlib import Path
+    from contextlib import closing
+    import restore
+    from render_memory import capacity_available
+    if not capacity_available():raise RuntimeError('Сервер занят')
+    stage=source.parent;out=stage/'verified'
+    try:
+        with zipfile.ZipFile(source) as z:
+            if sum(x.file_size for x in z.infolist())>128*1024*1024:raise ValueError('Распакованный архив превышает 128 МиБ.')
+            if 'manifest.json' not in z.namelist() or z.getinfo('manifest.json').file_size>2*1024*1024:raise ValueError('Нужен бизнес-ZIP Переправы.')
+            manifest=json.loads(z.read('manifest.json'))
+            if manifest.get('kind')!='pereprava_business_v2':raise ValueError('Нужен компактный бизнес-ZIP Переправы.')
+            ids=manifest.get('chat_ids',[])
+            if not isinstance(ids,list) or any(type(i) is not int or not restore_access(bot,uid,i) for i in ids):raise PermissionError('В архиве есть чужие чаты.')
+        count=restore.import_full(source,out)
+        finance=out/f'chat_{cid}'/'finance.sqlite3'
+        records=0;linked=False
+        if finance.is_file():
+            with closing(restore.ro_sqlite(finance)) as db:
+                records=db.execute('SELECT COUNT(*) FROM ledger').fetchone()[0]
+                linked=bool(db.execute("SELECT 1 FROM ledger WHERE origin_chat_id IS NOT NULL OR event_key LIKE 'fwd:%' LIMIT 1").fetchone())
+        # Telegram-linked history requires whole-system coordinated recovery, not an in-place finance swap.
+        with closing(bot.STORE.connect(cid)) as db:
+            local_linked=bool(db.execute("SELECT 1 FROM ledger WHERE origin_chat_id IS NOT NULL OR event_key LIKE 'fwd:%' LIMIT 1").fetchone())
+        archived_routes=out/f'chat_{cid}'/'forwarding.sqlite3'
+        archived_linked=False
+        if archived_routes.is_file():
+            with closing(restore.ro_sqlite(archived_routes)) as db:
+                archived_linked=bool(db.execute('SELECT 1 FROM deliveries LIMIT 1').fetchone() or db.execute('SELECT 1 FROM routes WHERE normal_enabled=1 OR finance_enabled=1 LIMIT 1').fetchone())
+        for f in out.glob('chat_*/forwarding.sqlite3'):
+            with closing(restore.ro_sqlite(f)) as db:
+                if db.execute('SELECT 1 FROM routes WHERE dest_chat=? AND (normal_enabled=1 OR finance_enabled=1) LIMIT 1',(cid,)).fetchone() or db.execute('SELECT 1 FROM deliveries WHERE dest_chat=? LIMIT 1',(cid,)).fetchone():archived_linked=True
+        eligible=finance.is_file() and cid==uid and scope_id(bot,cid)==cid and not (hasattr(bot,'shared_peer') and bot.shared_peer() and cid==bot.OWNER_ID) and not linked and not local_linked and not archived_linked and not _has_routes(bot,cid)
+        archive_digest=bot._file_sha256(source)
+        digest=bot._file_sha256(finance) if finance.is_file() else archive_digest;expires=int(time.time())+bot.STORE.timers(cid)['restore']
+        # Original compact archive remains staged only until confirmation or expiration.
+        if finance.is_file():finance.rename(stage/'finance.sqlite3')
+        shutil.rmtree(out)
+        ticket=_signed(bot,b'MiniRestore',[uid,cid,scope_id(bot,cid),token,digest,expires,eligible])
+        full_ticket=_signed(bot,b'MiniRestoreFull',[uid,cid,scope_id(bot,cid),token,archive_digest,expires])
+        return {'token':token,'digest':digest,'expires':expires,'ticket':ticket,'eligible':eligible,'records':records,'modules':count,'archive_digest':archive_digest,'full_ticket':full_ticket,'notice':'Архив проверен. Можно подготовить полный комплект для остановленных серверов.'}
+
+    except BaseException:
+        shutil.rmtree(stage,ignore_errors=True);raise
+
+
+def _has_routes(bot,cid):
+    if not bot.OWNER_ID:return False
+    rules=bot.system_routes()
+    if rules.routes_fast(cid):return True
+    path=rules._path(cid)
+    if path.is_file():
+        import sqlite3
+        from contextlib import closing
+        with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True)) as db:
+            if db.execute('SELECT 1 FROM deliveries LIMIT 1').fetchone():return True
+    # Existing inbound route also requires coordinated recovery.
+    for item in rules.known_chats():
+        src=int(item['chat_id'])
+        if any(int(r['dest_chat'])==cid for r in rules.routes_fast(src)):return True
+    return False
+
+
+def web_restore_action(bot,uid,cid,p):
+    import shutil, tempfile
+    from pathlib import Path
+    from contextlib import closing
+    from critical_sql import BUSINESS_TABLES,_ident
+    from critical_recovery import rebuild_finance
+    import restore
+    token=p.get('token');digest=p.get('digest');expires=p.get('expires');ticket=p.get('ticket');eligible=p.get('eligible')
+    if not isinstance(token,str) or not re.fullmatch('[0-9a-f]{32}',token) or not isinstance(digest,str) or not re.fullmatch('[0-9a-f]{64}',digest) or type(expires) is not int or type(eligible) is not bool or not isinstance(ticket,str) or not hmac.compare_digest(ticket,_signed(bot,b'MiniRestore',[uid,cid,scope_id(bot,cid),token,digest,expires,eligible])):raise ValueError('Неверное подтверждение архива.')
+    root=_restore_root(bot);stage=root/f'{uid}_{cid}_{token}'
+    if p['action']=='restore_cancel':shutil.rmtree(stage,ignore_errors=True);return {'notice':'Восстановление отменено.'}
+    if p['action']=='restore_prepare':
+        import zipfile
+        archive_digest=p.get('archive_digest');full_ticket=p.get('full_ticket')
+        if expires<=time.time() or not isinstance(archive_digest,str) or not re.fullmatch('[0-9a-f]{64}',archive_digest) or not isinstance(full_ticket,str) or not hmac.compare_digest(full_ticket,_signed(bot,b'MiniRestoreFull',[uid,cid,scope_id(bot,cid),token,archive_digest,expires])):raise ValueError('Подтверждение архива истекло.')
+        claimed=root/f'prepare_{uid}_{cid}_{token}'
+        try:stage.rename(claimed)
+        except OSError:raise ValueError('Архив уже использован или удалён.') from None
+        try:
+            source=claimed/'upload.zip'
+            if bot._file_sha256(source)!=archive_digest:raise ValueError('Архив изменился.')
+            with zipfile.ZipFile(source) as z:
+                ids=json.loads(z.read('manifest.json'))['chat_ids']
+                if any(not restore_access(bot,uid,i) for i in ids):raise PermissionError('Доступ к чатам изменился.')
+            out=claimed/'install';report=restore.prepare_install(source,out)
+            bundle=claimed/'install.zip'
+            with zipfile.ZipFile(bundle,'w',zipfile.ZIP_DEFLATED,compresslevel=4) as z:
+                for f in sorted(out.rglob('*')):
+                    if f.is_file():z.write(f,f.relative_to(out).as_posix())
+            if bundle.stat().st_size>48*1024*1024:raise ValueError('Комплект превышает лимит Telegram.')
+            ack=bot.TG.send_document_from_path(uid,'Pereprava_offline_restore.zip',bundle,caption='Подготовленные базы для обоих серверов. Текущие базы не изменены.')
+            if not isinstance(ack,dict) or not ack.get('message_id'):raise RuntimeError('Telegram не подтвердил отправку.')
+            return {'notice':'Комплект отправлен в личный Telegram. Действующие базы не изменены.','report':report}
+        finally:shutil.rmtree(claimed,ignore_errors=True)
+    if expires<=time.time() or not eligible or cid!=uid or p.get('scope')!='finance':raise ValueError('Истёк срок или восстановление требует остановленного сервера.')
+    claimed=root/f'apply_{uid}_{cid}_{token}'
+    with bot.RESTORE_MUTEX:
+        if cid in bot.RESTORE_BUSY:raise RuntimeError('Восстановление уже выполняется')
+        try:stage.rename(claimed)
+        except OSError:raise ValueError('Архив уже использован или удалён.') from None
+        bot.RESTORE_BUSY.add(cid)
+    try:
+        source=claimed/'finance.sqlite3'
+        if bot._file_sha256(source)!=digest:raise ValueError('Файл изменился.')
+        if _has_routes(bot,cid):raise ValueError('Есть связи пересылки. Нужен остановленный сервер.')
+        # Only local finance of an independent personal chat. Backup sent before changing any row.
+        with closing(bot.STORE.connect(cid)) as db, closing(restore.ro_sqlite(source)) as src, tempfile.TemporaryDirectory(prefix='pre_restore_') as temp:
+            ver=db.execute('PRAGMA data_version').fetchone()[0]
+            if db.execute("SELECT 1 FROM ledger WHERE origin_chat_id IS NOT NULL OR event_key LIKE 'fwd:%' LIMIT 1").fetchone():raise ValueError('Есть Telegram-связи. Восстановление требует остановленного сервера.')
+            backup=Path(temp)/'pre_restore.zip';restore.export_business(bot.STORE.root,backup,[cid])
+            ack=bot.TG.send_document_from_path(uid,'pre_restore_business.zip',backup,caption='Резервная копия перед строгой заменой финансов')
+            if not isinstance(ack,dict) or not ack.get('message_id'):raise RuntimeError('Telegram не подтвердил резервную копию')
+            if _has_routes(bot,cid):raise ValueError('Связи пересылки изменились.')
+            db.execute('BEGIN IMMEDIATE')
+            try:
+                if db.execute('PRAGMA data_version').fetchone()[0]!=ver:raise ValueError('Данные изменились после копии. Загрузите архив заново.')
+                # Only known table names/columns from the local trusted schema. No source SQL executes in live DB.
+                tables=BUSINESS_TABLES['finance'];order=['categories','category_keywords','currency_history','ledger',*[t for t in tables if t not in ('categories','category_keywords','currency_history','ledger')]]
+                for t in reversed(order):db.execute('DELETE FROM '+_ident(t))
+                for t in order:
+                    cols=[x[1] for x in db.execute('PRAGMA table_info('+_ident(t)+')')]
+                    source_cols=[x[1] for x in src.execute('PRAGMA table_info('+_ident(t)+')')]
+                    if set(cols)!=set(source_cols):raise ValueError('Схема архива отличается. Нужна офлайн-миграция.')
+                    names=','.join(_ident(c) for c in cols)
+                    db.executemany('INSERT INTO '+_ident(t)+'('+names+') VALUES('+','.join('?' for _ in cols)+')',src.execute('SELECT '+names+' FROM '+_ident(t)))
+                rebuild_finance(db)
+                if db.execute('PRAGMA foreign_key_check').fetchone():raise ValueError('Нарушены связи базы.')
+                db.execute('COMMIT')
+            except BaseException:
+                if db.in_transaction:db.execute('ROLLBACK')
+                raise
+        bot.MEGA.mark_dirty();bot.MEGA.snapshot_now()
+        return {'notice':'Финансы строго заменены. Настройки, пересылка и напоминания не изменены.'}
+    finally:
+        shutil.rmtree(claimed,ignore_errors=True)
+        with bot.RESTORE_MUTEX:bot.RESTORE_BUSY.discard(cid)
+
+def _module(bot,cid,uid,action,p):
+    # Services with Telegram-specific prompts retain their existing authentic workflow.
+    if cid!=uid:raise PermissionError('Откройте личный чат.')
+    if action=='native_picker':
+        raise ValueError('Подключите группу по ID внутри приложения.')
+    if action=='export':
+        if not bot.export_business_archive(cid,uid):raise RuntimeError('Экспорт не выполнен')
+        return {'notice':'Архив отправлен в личный чат Telegram.'}
+    if action=='open_module':
+        name=p.get('module')
+        screens={'google':'google_home','restore':'restore','forward':'forward_home','settings':'settings','mega':'mega_home','memory':'memory'}
+        if name in ('mega','memory') and not is_owner(bot,uid):raise PermissionError('Только системный владелец.')
+        if name=='forward' and not bot.forwarding_owner(uid):raise PermissionError('Нет прав пересылки.')
+        if name=='reminder':
+            # No manufactured Telegram message/update ID. User launches the real command.
+            return {'notice':'Закройте приложение и отправьте /reminders в личном чате.','command':'/reminders'}
+        if name not in screens:raise ValueError('Неизвестный раздел')
+        if name=='restore':bot.restore_menu_action(cid,uid,'/restore',chat_type='private')
+        else:bot.set_screen(cid,screens[name])
+        return {'notice':'Раздел открыт в личном чате Telegram.','close':True}
+    if action=='google':
+        import google_menu as gm
+        links=[]
+        for n in (1,2):
+            try:sid=gm.target(bot,cid,n)
+            except gm.gs.GoogleError:continue
+            if sid:links.append({'lane':n,'url':gm.sheet_link(sid)})
+        import google_visual
+        return {'visual_styles':list(google_visual.NAMES),'visual_style':bot.STORE.mode2_style(cid),'text':_readable(gm.view(bot,cid,'google_home')[0]),'display':dict(zip(('thousands','people'),bot.STORE.google_display(cid))),'links':links,'owner':is_owner(bot,uid),'modes':[{'id':n,'enabled':gm.mode_enabled(bot,cid,n)} for n in (1,2,3)]}
+    if action=='google_mode':
+        import google_menu as gm
+        n=_integer(p.get('mode'),1,3)
+        if type(p.get('enabled')) is not bool:raise ValueError('Неверный режим')
+        bot.tenant_rules(scope_id(bot,cid)).set_setting(scope_id(bot,cid),gm.MODE_KEYS[n],'1' if p['enabled'] else '0');bot.MEGA.mark_dirty();gm.auto.wake()
+        return {'notice':'Режим Google сохранён.'}
+    if action=='google_report':
+        import google_menu as gm
+        kind=p.get('kind');day=_day(p.get('day') or bot.today())
+        if kind not in ('day','week','thu','month','all'):raise ValueError('Неизвестный период')
+        if not gm.mode_enabled(bot,cid,1):raise ValueError('Режим 1 Google выключен')
+        sid=gm.target(bot,cid,1)
+        if not sid:raise ValueError('Сначала подключите Google в чате')
+        start,end=gm.gs.period(kind,day)
+        def job():
+            gm.mode_guard(bot,cid,sid,1)
+            rows=gm.gs.report_rows(bot.STORE,cid,start,end)
+            title=gm.gs.period_title(start,end,kind)+' · '+gm.auto.scope_for(bot,cid)+' · Отчёт'
+            gm.mode_guard(bot,cid,sid,1)
+            link=gm.gs.Client().publish(sid,title,rows)
+            gm.LAST_REPORT[cid]=(sid,gm.fmt_period(start,end),link)
+            return link
+        gm._run(bot,cid,job,'Режим 1 · отчёт создан.')
+        return {'notice':'Статус и ссылка будут отправлены в личный чат.'}
+    if action=='forward':
+        if not bot.forwarding_owner(uid):raise PermissionError('Нет прав пересылки.')
+        rules=bot.system_routes();chats=[{'id':str(x['chat_id']),'title':str(x.get('title') or x['chat_id'])[:160]} for x in rules.known_chats() if rules.registered(int(x['chat_id']))]
+        src=int(p.get('source',uid));dst=int(p.get('target',0))
+        if src!=dst and dst and rules.registered(src) and rules.registered(dst):route=rules.get_route(src,dst)
+        else:route=None
+        return {'chats':chats,'route':route,'primary':is_owner(bot,uid),'additional_owner':rules.get_setting(bot.OWNER_ID,'additional_owner_id','0') if is_owner(bot,uid) else None}
+    if action=='forward_owner_set':
+        if not is_owner(bot,uid) or not uid:raise PermissionError('Только системный владелец.')
+        old=p.get('expected');new=p.get('owner')
+        if not isinstance(old,str) or not isinstance(new,str) or not re.fullmatch(r'0|[1-9][0-9]{0,15}',new) or not re.fullmatch(r'0|[1-9][0-9]{0,15}',old) or int(new)>=2**52 or int(new)==bot.OWNER_ID:raise ValueError('Неверный Telegram ID.')
+        rules=bot.system_routes()
+        if not rules.compare_additional_owner(old,new):raise ValueError('Владелец изменился. Обновите раздел.')
+        if old!=new and old!='0' and hasattr(bot,'PANEL_UI'):
+            previous=int(old)
+            from storage import BUSINESS_SCOPE
+            token=BUSINESS_SCOPE.set((bot.STORE,previous,previous))
+            try:
+                if bot.STORE._file(previous,'ui').is_file():
+                    bot._remove_edit_prompt(previous,previous);bot.STORE.clear_owner_navigation(previous,previous)
+                    bot.PANEL_UI.refresh(bot.STORE,previous);bot.STORE.update_panel(previous,message_id=None,view_screen='day')
+            finally:BUSINESS_SCOPE.reset(token)
+        bot.MEGA.mark_dirty();return {'notice':'Дополнительный владелец сохранён.','additional_owner':new}
+    if action=='forward_set':
+        if not bot.forwarding_owner(uid):raise PermissionError('Нет прав пересылки.')
+        rules=bot.system_routes();src=int(p['source']);dst=int(p['target']);kind=p['kind'];enabled=p['enabled']
+        if src==dst or not rules.registered(src) or not rules.registered(dst) or kind not in ('finance','normal') or type(enabled) is not bool:raise ValueError('Недоступная связь')
+        rules.set_route(src,dst,kind,enabled);bot.MEGA.mark_dirty();return {'notice':'Связь сохранена.'}
+    if action=='memory':
+        if not is_owner(bot,uid):raise PermissionError('Только системный владелец.')
+        import render_memory
+        return {'text':_readable(render_memory.view(bot.MEGA.transport))}
+    raise ValueError('Неизвестное действие')
+
+
+# Same keyboard renderer and handlers as the three Telegram interfaces. The
+# request-local capture has no persistent web state, queues or fake message IDs.
+MENU_CAPTURE=ContextVar('mini_menu_capture',default=None)
+MENU_ROOTS={'day','settings','business_modes','calendar','currencies','running','articles_report','reserve','month','google_home','forward_home','finance_chats','help','peer_settings','mega_home','memory'}
+MENU_INPUTS={'currency_add','reserve_add','reserve_edit','reserve_list','reserve_change',
+    'report_dates','report_from','report_to','report_min','report_max','report_ids',
+    'category_full_add','category_full_edit','new_name','new_words','edit_name','edit_words',
+    'google_people_input','google_period_input','google_link','peer_url'}
+# For record mutations use native web UID/revision checks and signed delete
+# tickets. Restore must use its dedicated preview/strict-replacement endpoint.
+MENU_NATIVE={'✏️ Операции':'day','➕ Операция':'day','♻️ Восстановить из файла':'restore',
+    '⏰ Напоминалка':'reminder','👤 Доп. владелец':'forward'}
+MENU_BLOCK={'🗑 Отключить доп. владельца','✅ Удалить запись','✅ Удалить выбранное',
+    '✏️ Изменить запись','📅 Изменить дату','📁 Назначить статью','🗑 Удалить запись',
+    '✅ Удалить резерв','🗑 Удалить резерв'}
+MENU_RESTRICTED={'restore','record_edit','record_delete_confirm','assign_category','bulk_confirm','operations','reserve_delete_confirm','forward_owner','reminder','add'}
+
+def _menu_access(bot,uid,cid,screen):
+    import forwarding_handlers as fw,google_menu as gm
+    if screen in fw.SCREENS and (cid!=uid or not bot.forwarding_owner(uid)):raise PermissionError('Нет прав пересылки.')
+    if (screen.startswith('mega_') or screen.startswith('peer_') or screen=='memory') and (cid!=uid or not is_owner(bot,uid)):raise PermissionError('Только системный владелец.')
+    if screen in gm.SCREENS and cid!=uid:raise PermissionError('Откройте личный чат.')
+
+
+def fw_screens():
+    from forwarding_handlers import SCREENS
+    return SCREENS
+
+def _menu_render(bot,uid,cid,capture):
+    panel=bot.STORE.panel(cid);screen=panel.get('view_screen') or 'day'
+    _menu_access(bot,uid,cid,screen)
+    if screen in ('interface','interface_module'):return {'native':'settings'}
+    if screen in MENU_RESTRICTED:
+        # Do not reuse a pending confirmation made in another Telegram client.
+        return {'native':{'restore':'restore','reminder':'reminder','forward_confirm':'forward','forward_owner':'forward','reserve_delete_confirm':'reserve','confirm':'articles'}.get(screen,'day'), 'notice':'Для этого действия используется защищённая веб-форма.'}
+    capture.clear();capture['cid']=cid;bot.render(cid)
+    panel=bot.STORE.panel(cid);screen=panel.get('view_screen') or 'day'
+    _menu_access(bot,uid,cid,screen)
+    if screen in MENU_RESTRICTED:return {'native':'day'}
+    state=bot.STORE.state(cid,uid) or {};deadline=bot.STORE.state_deadline(cid,uid)
+    if screen in ('confirm','forward_confirm') and state.get('action')!='web_menu_confirm':
+        return {'native':'articles' if screen=='confirm' else 'forward','notice':'Начните подтверждение заново.'}
+    rows=(capture.get('markup') or {}).get('keyboard',[])
+    counts=Counter(b.get('text') for row in rows for b in row)
+    buttons=[]
+    for row in rows:
+        result=[]
+        for b in row:
+            label=b.get('text','')
+            if not label or counts[label]!=1 or label in MENU_BLOCK or 'Интерфейс' in label or 'Клавиатур' in label:continue
+            if set(b)=={'text'}:result.append({'label':label})
+            elif 'request_chat' in b and cid==uid:
+                request_id=b['request_chat'].get('request_id')
+                if request_id==2688 and screen=='settings':result.append({'label':label,'native':'group'})
+                elif request_id==2655 and screen in fw_screens():result.append({'label':label,'native':'forward_group'})
+        if result:buttons.append(result)
+    if screen=='settings' and cid==uid and not any(x.get('native')=='group' for r in buttons for x in r):
+        buttons.append([{'label':'Подключить свою группу по ID','native':'group'}])
+    if screen=='category':buttons.append([{'label':'Управление статьями','native':'articles'}])
+    if screen=='reserve_item':buttons.append([{'label':'Управление гомонковыми','native':'reserve'}])
+    if screen=='forward_pair':buttons.append([{'label':'Управление маршрутами','native':'forward'}])
+    content=_readable(capture.get('text',''))
+    # Bind to durable panel/state, not an untrusted button label. Include text to
+    # invalidate a menu when its displayed data changes. Exclude publication IDs.
+    fingerprint=hashlib.sha256(json.dumps([panel,state,deadline,content,buttons],sort_keys=True,default=str,ensure_ascii=False).encode()).hexdigest()
+    expires=int(time.time())+120
+    if deadline:expires=min(expires,int(deadline))
+    ticket=_signed(bot,b'MiniSharedMenu',[uid,cid,scope_id(bot,cid),fingerprint,expires])
+    input_kind=state.get('action') if state.get('action') in MENU_INPUTS else None
+    if screen in ('timer_item','forward_register'):input_kind=screen
+    return {'screen':screen,'text':content,'rows':buttons,'input':input_kind,'fingerprint':fingerprint,'expires':expires,'ticket':ticket,'nonce':panel.get('web_menu_nonce',''),
+        'day':panel.get('view_date') or bot.today(),'currency':panel.get('currency') or 'ARS','currencies':bot.STORE.currencies(cid) or ['ARS']}
+
+
+def shared_menu(bot,uid,cid,p):
+    import forwarding_handlers as fw,google_menu as gm,reminder_bridge as rb
+    action=p['action'];capture={'cid':cid};token=MENU_CAPTURE.set(capture)
+    try:
+        if action=='menu_leave':
+            # Explicit handoff: never consume a subsequent real financial input
+            # as if it were a previously opened web form.
+            nonce=p.get('nonce')
+            if not isinstance(nonce,str) or not bot.STORE.leave_web_menu(cid,uid,nonce):raise ValueError('Меню изменилось. Обновите экран.')
+            return {'notice':'Меню закрыто.'}
+        if action=='menu_open':
+            screen=p.get('screen','day')
+            if screen not in MENU_ROOTS:raise ValueError('Неизвестный раздел.')
+            _menu_access(bot,uid,cid,screen)
+            currency=bot.STORE.validate_currency(p.get('currency') or 'ARS')
+            if currency not in (bot.STORE.currencies(cid) or ['ARS']):raise ValueError('Неизвестная валюта.')
+            day=_day(p.get('day') or bot.today())
+            bot._cancel_edit(cid,uid);bot.STORE.clear_state(cid,uid);bot.STORE.cancel_bulk(cid,uid)
+            bot.STORE.update_panel(cid,view_date=day,currency=currency,page=0,web_menu_active=1,web_menu_nonce=secrets.token_hex(16))
+            if screen=='articles_report':bot.open_articles(cid,reset=True)
+            elif screen=='calendar' or screen=='month':bot.set_screen(cid,screen,menu_month=day[:7])
+            else:bot.set_screen(cid,screen)
+            return _menu_render(bot,uid,cid,capture)
+        if not bot.STORE.panel(cid).get('web_menu_active'):raise ValueError('Откройте меню заново.')
+        if bot._expire_interface(cid,uid,callback=True):
+            return {**_menu_render(bot,uid,cid,capture),'notice':'Время действия истекло. Откройте действие заново.'}
+        current=_menu_render(bot,uid,cid,capture)
+        if 'native' in current:
+            bot.STORE.leave_web_menu(cid,uid,bot.STORE.panel(cid).get('web_menu_nonce',''));return current
+        if action=='menu_read':return current
+        expires=p.get('expires');fingerprint=p.get('fingerprint');ticket=p.get('ticket')
+        if type(expires) is not int or not time.time()<expires<=time.time()+120 or fingerprint!=current['fingerprint'] or not isinstance(ticket,str) or not hmac.compare_digest(ticket,_signed(bot,b'MiniSharedMenu',[uid,cid,scope_id(bot,cid),fingerprint,expires])):
+            return {**current,'notice':'Меню изменилось или истекло. Выберите действие снова.'}
+        next_nonce=secrets.token_hex(16)
+        if not bot.STORE.claim_web_menu(cid,current['nonce'],next_nonce):
+            return {**_menu_render(bot,uid,cid,capture),'notice':'Меню уже изменилось. Повторите выбор.'}
+        chat_type='private' if cid==uid else 'group'
+        if action=='menu_click':
+            label=p.get('label');matched=next((x for row in current['rows'] for x in row if x['label']==label),None)
+            if not matched:raise ValueError('Кнопка недоступна.')
+            if matched.get('native') in ('group','forward_group'):
+                # Re-render after CAS; the old ticket is already spent.
+                return {**_menu_render(bot,uid,cid,capture),'group_input':matched['native']}
+            if matched.get('native') or label in MENU_NATIVE:
+                bot.STORE.leave_web_menu(cid,uid,next_nonce)
+                return {'native':matched.get('native') or MENU_NATIVE[label]}
+            if label in getattr(bot,'OWNER_SCOPE_BUTTONS',set()):
+                bot.STORE.leave_web_menu(cid,uid,next_nonce)
+                raise ValueError('Переключите контур на главном экране приложения.')
+            if label==rb.HOME:bot.set_screen(cid,'business_modes')
+            elif label==rb.FINANCE:bot.open_dashboard(cid,reset=True)
+            elif label==rb.REMINDERS:
+                bot.STORE.leave_web_menu(cid,uid,next_nonce);return {'native':'reminder'}
+            elif fw.is_forward_caption(label) and cid==uid and bot.forwarding_owner(uid) and (current['screen'] in fw.SCREENS or label in ('🔁 Пересылка','💰 Финансы чатов')):fw.handle_forward_menu(bot,cid,uid,label)
+            elif not bot.handle_menu(cid,uid,label,chat_type=chat_type):raise ValueError('Действие недоступно в этом меню.')
+            if label in ('🗑 Удалить статью','🗑 Удалить связь') and bot.STORE.panel(cid).get('view_screen') in ('confirm','forward_confirm'):
+                bot.STORE.set_state(cid,uid,'web_menu_confirm',timer_key='single_confirm')
+            elif current['screen'] in ('confirm','forward_confirm'):
+                bot.STORE.clear_state(cid,uid)
+        elif action=='menu_input':
+            value=p.get('value');kind=current.get('input')
+            if not isinstance(value,str) or not 0<len(value)<=4000:raise ValueError('Введите допустимое значение.')
+            value=value.strip()
+            if p.get('group') in (True,'group') and current['screen']=='settings' and cid==uid and re.fullmatch(r'-[0-9]{5,19}',value):
+                bot._user_attach_group_from_private(uid,value)
+            elif p.get('group')=='forward_group' and current['screen'] in fw.SCREENS and cid==uid and bot.forwarding_owner(uid) and re.fullmatch(r'-[0-9]{5,19}',value):
+                fw._register_by_id(bot,cid,value)
+            elif kind=='timer_item' and re.fullmatch(r'[0-9]{1,5}',value):bot._timer_menu(cid,uid,'⏱ '+value+' сек',chat_type)
+            elif kind=='forward_register' and cid==uid and bot.forwarding_owner(uid) and re.fullmatch(r'-[0-9]{5,19}',value):fw.handle_forward_menu(bot,cid,uid,value)
+            elif kind and kind.startswith('google_') and cid==uid:gm.consume(bot,cid,uid,value)
+            elif kind=='peer_url' and cid==uid and is_owner(bot,uid):bot.consume_peer_state(cid,uid,value)
+            elif kind in MENU_INPUTS and kind in ('category_full_add','category_full_edit','new_name','new_words','edit_name','edit_words'):bot.consume_category_state(cid,uid,value)
+            elif kind in MENU_INPUTS:bot.consume_finance_state(cid,uid,value)
+            else:raise ValueError('Нет активного поля ввода.')
+        else:raise ValueError('Неизвестное действие.')
+        last=capture.get('text');result=_menu_render(bot,uid,cid,capture)
+        if 'native' in result:bot.STORE.leave_web_menu(cid,uid,next_nonce)
+        if last and _readable(last)!=result.get('text'):result['notice']=_readable(last)[:500]
+        return result
+    finally:MENU_CAPTURE.reset(token)
+
+
+def full_data(bot,uid,p,cid):
+    from fast_engine import TIMER_SPECS,TIMEOUT_CONTEXT
+    s=bot.STORE;action=p.get('action')
+    # Existing restoration gate applies to all actions including settings.
+    if action.startswith('menu_'):return shared_menu(bot,uid,cid,p)
+    if action=='form_begin':return form_begin(bot,uid,cid,p.get('kind'))
+    check_form(bot,uid,cid,p)
+    if action.startswith('reminder_'):return reminder_api(bot,uid,cid,p)
+    if action in ('google_period','google_repair','google_display','google_check','google_connect_begin','google_connect_finish','google_disconnect'):return google_extra(bot,cid,uid,action,p)
+    if action=='restore_apply' and (scope_id(bot,cid)!=cid or (hasattr(bot,'shared_peer') and bot.shared_peer() and cid==bot.OWNER_ID)):raise ValueError('Общий контур: используйте комплект восстановления двух серверов.')
+    if action in ('restore_apply','restore_cancel','restore_prepare'):return web_restore_action(bot,uid,cid,p)
+    if action in ('export','open_module','google','google_mode','google_report','forward','forward_set','forward_owner_set','native_picker','memory'):
+        return _module(bot,cid,uid,action,p)
+    if action=='settings':
+        panel=s.panel(cid);values=(TIMEOUT_CONTEXT.get() or (cid,s.timers(cid)))[1]
+        return {'timers':[{'key':k,'label':v[0],'value':values[k],'min':v[2],'max':v[3]} for k,v in TIMER_SPECS.items()],
+                'prefs':{k:bool(panel.get(k)) for k in ('spiritual_words','show_ars','operations_one_window','running_inline_balance','running_single_line')},'display':{k:panel.get(k) for k in ('operation_style','operation_single_line','operation_line_width','operation_bold','operation_ascending','summary_after')},'interface':{'window':panel.get('window_mode'),'keyboard':panel.get('keyboard_mode'),'inline_days':bool(panel.get('inline_days'))},'mode':'mini','finance_mode':(bot.effective_finance_mode(cid) if hasattr(bot,'effective_finance_mode') else bot.chat_rules(cid).finance_mode(cid) if hasattr(bot,'chat_rules') and bot.chat_rules(cid) else 'visible'),'owner':is_owner(bot,uid),'private':cid==uid}
+    if action=='finance_mode':
+        mode=p.get('mode')
+        if mode not in ('visible','compact','silent','off'):raise ValueError('Неверный режим финансов.')
+        rules=bot.chat_rules(scope_id(bot,cid))
+        if rules is None:raise PermissionError('Нет доступа.')
+        rules.set_setting(scope_id(bot,cid),'finance_mode',mode);bot.system_routes().mode_cache.pop(scope_id(bot,cid),None);bot.MEGA.mark_dirty()
+        return {'notice':'Режим финансов сохранён.'}
+    if action=='timer':
+        s.set_timer(cid,p['key'],p['seconds']);bot.MEGA.mark_dirty();return {'notice':'Таймер сохранён.'}
+    if action=='preference':
+        if type(p.get('enabled')) is not bool:raise ValueError('Некорректная настройка')
+        s.set_operation_display(cid,p['key'],int(p['enabled']));bot.MEGA.mark_dirty();return {'notice':'Настройка сохранена.'}
+    if action=='display_setting':
+        import ui
+        key=p.get('key');value=p.get('value')
+        options={'operation_style':tuple(ui.OP_STYLE_NAMES),'operation_line_width':ui.OP_LINE_WIDTHS,'operation_bold':(-1,0,1),'operation_single_line':(0,1),'operation_ascending':(0,1),'summary_after':(0,1)}
+        if type(value) is not int or value not in options.get(key,()):raise ValueError('Неизвестная настройка отображения')
+        s.update_panel(cid,**{key:value});bot.MEGA.mark_dirty();return {'notice':'Оформление Telegram сохранено.'}
+    if action in ('interface','mode'):
+        raise ValueError('Доступен только Mini App.')
+    currency=s.validate_currency(p.get('currency','ARS'))
+    if currency not in (s.currencies(cid) or ['ARS']):raise ValueError('Выберите существующую валюту')
+    day=_day(p.get('day') or bot.today());page=_integer(p.get('page',0),0,10000)
+    if action=='currency_mode':
+        s.set_currency_view_mode(cid,currency,p.get('mode'));bot.MEGA.mark_dirty();return {'notice':'Режим валюты сохранён.'}
+    if action=='month':
+        result=s.month_summary(cid,day[:7],currency);return {'summary':{k:str(result[k]) for k in ('opening','closing','income','expense')},'articles':[{**r,'expense_minor':str(r['expense_minor'])} for r in result['articles']]}
+    if action=='articles':
+        cat=p.get('category');cat=None if cat is None else _integer(cat,0,2**31-1)
+        r=s.article_report(cid,_day(p.get('start') or day),_day(p.get('end') or day),currency,category_id=cat,page=page,limit=30)
+        return {'total':str(r['total']),'articles':[{**x,'expense_minor':str(x['expense_minor'])} for x in r['articles']], 'entries':[{**x,'amount_minor':str(x['amount_minor'])} for x in r['entries']], 'more':r['more'], 'categories':s.categories(cid,currency)}
+    if action=='reserve':
+        r=s.reserve(cid,currency);return {**r,**{k:str(r[k]) for k in ('target','effective','available','balance')},'entries':[{**x,'amount_minor':str(x['amount_minor'])} for x in r['entries']]}
+    rules=bot.chat_rules(cid)
+    if not rules or (bot.effective_finance_mode(cid,rules) if hasattr(bot,'effective_finance_mode') else rules.finance_mode(cid))=='off':raise PermissionError('Финансы этого чата выключены.')
+    if action=='create':
+        key=p.get('request_id')
+        if not isinstance(key,str) or not re.fullmatch('[0-9a-f]{32}',key):raise ValueError('Некорректный ID запроса')
+        tx=_tx(p,currency);routes=(bot.unified_routes(cid) if hasattr(bot,'unified_routes') else bot.system_routes().routes_fast(cid)) if bot.OWNER_ID else []
+        if s.source_event_rows(cid,'web:'+str(uid)+':'+key):return {'notice':'Операция уже принята.'}
+        if routes or (hasattr(rules,'get_setting') and rules.get_setting(cid,'web_create:'+str(uid)+':'+key,'')):return routed_create(bot,rules,uid,cid,key,day,tx,routes)
+        inserted,_=s.add_transaction(cid,'web:'+str(uid)+':'+key,day,tx,0)
+        if inserted:bot.MEGA.mark_dirty()
+        return {'notice':'Операция сохранена.' if inserted else 'Операция уже принята.'}
+    if action=='edit':
+        rec=_record(s,cid,currency,p);tx=_tx(p,currency)
+        if not bot._finance_change(cid,rec,tx,new_day=day,expected_revision=rec['revision']):raise ValueError('Запись не изменена')
+        return {'notice':'Операция изменена.'}
+    if action in ('delete_preview','delete'):
+        entries=p.get('entries')
+        if not isinstance(entries,list) or not 1<=len(entries)<=40:raise ValueError('Выберите от 1 до 40 записей')
+        rows=[_record(s,cid,currency,x) for x in entries if isinstance(x,dict)]
+        if len(rows)!=len(entries) or len({r['uid'] for r in rows})!=len(rows):raise ValueError('Некорректный выбор')
+        if action=='delete_preview':
+            ttl=s.timers(cid)['single_confirm' if len(rows)==1 else 'bulk_confirm']
+            # A disabled UI timer still leaves a short-lived signed security challenge.
+            expires=int(time.time())+(ttl or 600)
+            return {'expires':expires,'ticket':_ticket(bot,uid,cid,currency,rows,expires),'sum':str(sum(r['amount_minor'] for r in rows)),'count':len(rows)}
+        expires=_integer(p.get('expires'),1,2**53-1);ticket=p.get('ticket')
+        if expires<int(time.time()) or not isinstance(ticket,str) or not hmac.compare_digest(ticket,_ticket(bot,uid,cid,currency,rows,expires)):raise ValueError('Подтверждение истекло. Выберите заново.')
+        expected={r['id']:(r['uid'],r['amount_minor'],r['currency'],r['revision']) for r in rows}
+        removed=s.bulk_delete(cid,list(expected),expected);bot.MEGA.mark_dirty();bot._sync_bulk_finance(cid,removed)
+        return {'notice':'Удалено операций: '+str(len(removed))}
+    if action=='assign':
+        rec=_record(s,cid,currency,p);category=_integer(p.get('category'),0,2**31-1)
+        s.assign_category(cid,rec['uid'],currency,category or None,expected_revision=rec['revision']);bot.MEGA.mark_dirty()
+    elif action=='category_save':
+        cat=p.get('category');cat=None if cat is None else _integer(cat,1,2**31-1)
+        name=p.get('name');words=p.get('keywords','')
+        if not isinstance(name,str) or not isinstance(words,str) or len(words)>2000:raise ValueError('Неверные данные статьи')
+        s.save_category_details(cid,currency,name,words,cat);bot.MEGA.mark_dirty()
+    elif action=='category_detail':
+        cat=s.category(cid,_integer(p.get('category'),0,2**31-1),currency)
+        if not cat:raise ValueError('Статья не найдена')
+        return cat
+    elif action=='reserve_enabled':
+        if type(p.get('enabled')) is not bool:raise ValueError('Некорректный режим')
+        s.set_reserve_enabled(cid,currency,p['enabled']);bot.MEGA.mark_dirty()
+    elif action=='reserve_save':
+        tx=_tx(p,currency);recid=p.get('id')
+        if tx.amount_minor<=0:raise ValueError('Нужна положительная сумма')
+        if recid is None:s.reserve_add(cid,currency,tx.note or 'Без имени',tx.amount_minor)
+        elif not s.reserve_change(cid,currency,_integer(recid,1,2**31-1),tx.note,tx.amount_minor):raise ValueError('Резерв не найден')
+        bot.MEGA.mark_dirty()
+    elif action=='reserve_delete':
+        if not s.reserve_remove(cid,currency,_integer(p.get('id'),1,2**31-1)):raise ValueError('Резерв не найден')
+        bot.MEGA.mark_dirty()
+    else:raise ValueError('Неизвестное действие')
+    return {'notice':'Сохранено.'}
+
+_ASSETS=Path(__file__).with_name('mini_assets')
+HTML=(_ASSETS/'index.html').read_text(encoding='utf-8').replace('{{MINI_CSS}}',(_ASSETS/'style.css').read_text(encoding='utf-8'))
+JS=(Path(__file__).with_name('mini_assets')/'app.js').read_text(encoding='utf-8')
+
+
+async def dispatch(bot,request,heavy=None):
+    from aiohttp import web
+    import asyncio
+    headers={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer',
+             'Content-Security-Policy':"default-src 'none'; script-src 'self' https://telegram.org; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'self' https://web.telegram.org https://*.telegram.org"}
+    if not url(bot):return web.Response(status=404,headers=headers)
+    if request.path=='/mini' and request.method=='GET':return web.Response(text=HTML,content_type='text/html',headers=headers)
+    if request.path=='/mini/app.js' and request.method=='GET':return web.Response(text=JS,content_type='application/javascript',headers=headers)
+    if request.path not in ('/mini/api','/mini/upload') or request.method!='POST':return web.Response(status=405,headers=headers)
+    try:
+        if not bot.BOOT_READY.is_set():return web.json_response({'error':'Бот восстанавливает базу. Повторите позже.'},status=503,headers=headers)
+        auth=request.headers.get('Authorization','')
+        if not auth.startswith('tma '):raise PermissionError('Откройте приложение из Telegram.')
+        uid=authenticate(auth[4:],bot.BOT_TOKEN)
+        origin=request.headers.get('Origin')
+        if origin and origin!=url(bot).removesuffix('/mini'):raise PermissionError('Неверный источник запроса.')
+        if request.path=='/mini/upload':
+            import shutil, uuid
+            cid=int(request.headers.get('X-Chat-Id','0'))
+            if not allowed(bot,uid,cid):raise PermissionError('Нет доступа к чату.')
+            if restore_scope_busy(bot,cid):raise RuntimeError('Восстановление уже выполняется')
+            if request.content_type!='application/zip' or request.content_length is None or not 0<request.content_length<=40*1024*1024:raise ValueError('Загрузите ZIP размером до 40 МиБ.')
+            root=_restore_root(bot);token=uuid.uuid4().hex
+            for old in root.glob(f'{uid}_{cid}_*'):
+                if time.time()-old.stat().st_mtime>7200:shutil.rmtree(old,ignore_errors=True)
+            if len(list(root.glob(f'{uid}_{cid}_*')))>=2:raise ValueError('Отмените предыдущие проверки архива.')
+            stage=root/f'{uid}_{cid}_{token}';stage.mkdir(mode=0o700);source=stage/'upload.zip';size=0
+            try:
+                with source.open('xb') as f:
+                    async for block in request.content.iter_chunked(256*1024):
+                        size+=len(block)
+                        if size>40*1024*1024:raise ValueError('Архив слишком большой.')
+                        f.write(block)
+                if size!=request.content_length:raise ValueError('Неполный архив.')
+                result=await (heavy.run(restore_preview,bot,uid,cid,token,source) if heavy else asyncio.to_thread(restore_preview,bot,uid,cid,token,source))
+                # One-shot expiry; no polling or per-user threads.
+                transport=getattr(bot.TG,'transport',None)
+                if transport:transport.later(max(0,result['expires']-time.time()),lambda:shutil.rmtree(stage,ignore_errors=True))
+                return web.json_response(result,headers=headers)
+            except BaseException:
+                shutil.rmtree(stage,ignore_errors=True);raise
+        if request.content_type!='application/json' or request.content_length is None or not 0<request.content_length<=16384:raise ValueError('Некорректный запрос')
+        payload=await request.json()
+        slow=isinstance(payload,dict) and payload.get('action') in ('export','restore_apply','restore_prepare','google_report','google_check','google_period','google_repair')
+        result=await (heavy.run(data,bot,uid,payload) if heavy and slow else asyncio.to_thread(data,bot,uid,payload))
+        return web.json_response(result,headers=headers)
+    except PermissionError as exc:return web.json_response({'error':str(exc)},status=403,headers=headers)
+    except (ValueError,TypeError,KeyError,OverflowError) as exc:return web.json_response({'error':str(exc)[:180] if isinstance(exc,ValueError) else 'Некорректный запрос или параметры.'},status=400,headers=headers)
+    except RuntimeError:return web.json_response({'error':'База временно недоступна. Повторите позже.'},status=503,headers=headers)
+    except Exception:
+        bot.LOG.exception('Mini App request failed')
+        return web.json_response({'error':'Запрос не подтверждён. Проверьте данные перед повтором.'},status=503,headers=headers)

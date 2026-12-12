@@ -1,0 +1,18 @@
+# 2.7.80 — Mini App independent
+
+Standalone distribution. No commits pushed and no Render configuration changed. Based on 2.7.79, with selective adaptation of ordinary-bot changes up to 2.7.70.20. Source history reviewed from `stable-2.7.70.3-unified-owner` through `d8d907f9dc8c3378cda6e0d4688ac51ca6e935bb`. This is NOT a complete cherry-pick or a certified production release.
+
+## Changes
+- Own MEGA folder `Pereprava_Mini_App`, bounded staged restore, first import from `MEGA_BACKUP_DIR_MAIN` only if own data and surviving local databases are absent. Original folder never receives uploads. If recovery fails the service starts locally; backup and automatic Google projection are withheld until successful recovery, to avoid overwriting unknown remote history.
+- Own Google Sheets ID hardcoded: `13hRvyefcthckpTAKg_TQ208OEEcW18HQJOOmGR9B80Y`. Both owner modes share the workbook, not tabs. Google access is still required. Do not configure the same data directory for both bots.
+- Twenty manual visual layouts, including chart-free 20; stable tab names, separate currencies, signed displays in layout 20; Google scale is global. Standard weekly report has fixed row heights and clipped descriptions, with native notes preserved.
+- Bound Google tabs by persistent sheet ID in SQLite, verify exact ownership marker, recover a deleted requested tab, restore its canonical name if renamed. Reject foreign markers, ambiguous candidates, and concurrent writes to the same weekly tab. No full ledger rewriting.
+- Auto weekly lane only updates the current Thursday–Wednesday week; historical edits update current opening balance, historical tabs require manual request. Old dirty keys preserved. Mode 1 avoids remote calls when an initialized session is idle. Manual requests and exchange-rate changes wake scheduler. Google reads grouped; retry read-only failures once, never blindly replay writes with unknown outcome; quota backoff and bounded latency samples visible in health.
+- MEGA chooses newest snapshot across active/archive locations; RCD job polling backs off. SQLite queue inserts explicitly name columns for ordinary-bot schema with checked_version.
+- No Telegram interface switching, no mandatory /start for authenticated web app. Telegram remains transport for app launch, file delivery, routing and notifications.
+
+## Limitations
+The complete direct Google engine (read-by-sheet-ID data filters, automatic structural repair and persisted report-state scheduler), complete owner diagnostic controls, every storage/forwarding optimization, and full ordinary-bot regression port are not included. Existing legacy Telegram-specific tests are retained for reference; they are not all compatible with Mini App-only policy. Live MEGA, live Google, Docker build, and Render deployment have not been verified. See 2.7.79 release notes for Render variables and recovery behavior; use `MINI_APP_DATA_DIR` on a persistent disk. Use one bot token on only one running service at a time.
+
+## Verified local checks
+Focused suite: 46 passed, 20 visual-report subtests passed (test_mini_updates_2780, test_mini_recovery_2779, test_mini_visual_2779, test_google_week_2726, test_google_live_2724, test_mini_app_2772, test_mini_app_2773). Python compile and JavaScript syntax checks passed. Three existing expectations were revised to match current-week-only synchronization and no interface switching; no failing assertion was hidden in this focused suite. Earlier expanded run of these modules plus MEGA/RCD tests: 62 passed and two obsolete interface assertions failed before the final fixes. Full legacy suite remains unverified; original 2.7.79 full suite stopped at 30 failures, including legacy Telegram/boot behaviors.
