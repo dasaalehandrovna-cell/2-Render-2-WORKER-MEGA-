@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Переправа Финансы 2.7.83 — independent Mini App edition."""
+"""Переправа Финансы 2.7.84 — independent Mini App edition."""
 import asyncio
 import csv
 import hashlib
@@ -104,7 +104,9 @@ PEER=PeerKeepalive(FWD,OWNER_ID)
 # Engine initialized after Telegram client is constructed. No global DB/buttons lock.
 FWD_ENGINE=None
 ALLOW_GROUP_FINANCE=os.getenv('ALLOW_GROUP_FINANCE','0').lower() in {'1','true','yes'}
-FINANCE_LEGACY_INPUT=os.getenv('FINANCE_LEGACY_INPUT','1').lower() in {'1','true','yes'}
+# Mini App always uses the ordinary bot's free-form financial parser.
+# Old Render environments set FINANCE_LEGACY_INPUT=0; ignore that legacy switch.
+FINANCE_LEGACY_INPUT=True
 # Edition is fixed at build time; there is NO Render or menu switch.
 BUILD_NAME='mini_app_only'
 # Transient restore job metadata. The only lock below protects *restore actions*,
@@ -521,6 +523,10 @@ def _file_sha256(path):
 
 def _restore_status(cid, message, *,preview=None):
     RESTORE_STATUS[cid]={'text':message,'preview':preview}
+    if mini_app.MENU_CAPTURE.get() is None:
+        suffix='\n\n/restore_confirm — подтвердить; /restore_cancel — отменить.' if preview else ''
+        if preview and RESTORE_PENDING.get(cid,{}).get('scope')=='choose_source':suffix+='\n/restore_chat ID — выбрать исходный чат; /restore_all — весь архив (владелец).'
+        deferred_call('sendMessage',{'chat_id':cid,'text':message+suffix})
     try:
         if STORE.panel(cid)['view_screen']!='restore':
             STORE.update_panel(cid,view_screen='restore')
@@ -667,6 +673,7 @@ def _apply_restore(cid,job):
         msg+=(' MEGA: свежий снимок отправляется в фоне.' if scheduled else
               ' ⚠️ MEGA: соединение не настроено; локальные записи сохранены.')
         open_dashboard(cid,reset=True,force_keyboard=True,notice=msg)
+        deferred_call('sendMessage',{'chat_id':cid,'text':msg})
     except Exception as exc:
         LOG.exception('Restore apply failed, chat=%s',cid)
         _restore_status(cid,'❌ Восстановление прервано: '+str(exc)[:350]+
@@ -695,7 +702,7 @@ def restore_menu_action(cid,uid,txt,reply=None,chat_type=None):
             if int(doc.get('file_size') or 0)>restore.MAX_ARCHIVE_BYTES:
                 raise restore.RestoreError('Слишком большой файл (лимит 50 МБ).')
             with RESTORE_MUTEX:
-                if cid in RESTORE_BUSY:
+                if RESTORE_BUSY:
                     raise restore.RestoreError('Восстановление уже обрабатывается. Дождитесь результата.')
                 RESTORE_BUSY.add(cid)
                 old=RESTORE_PENDING.pop(cid,None)
@@ -775,10 +782,11 @@ def restore_menu_action(cid,uid,txt,reply=None,chat_type=None):
         if job:Path(job['path']).unlink(missing_ok=True)
         RESTORE_STATUS.pop(cid,None)
         open_dashboard(cid,force_keyboard=True,notice='Восстановление отменено. База не изменена.')
+        if mini_app.MENU_CAPTURE.get() is None:deferred_call('sendMessage',{'chat_id':cid,'text':'Восстановление отменено. База не изменена.'})
         return True
     if txt in ('✅ Подтвердить восстановление','♻️ Восстановить из этого файла'):
         with RESTORE_MUTEX:
-            if cid in RESTORE_BUSY:
+            if RESTORE_BUSY:
                 in_progress=True;job=None
             else:
                 in_progress=False
@@ -2635,6 +2643,7 @@ def _after_forward_complete(cid,mid,day,tx,event_key,business_cid=None):
 def _routing_control(text):
     s=(text or '').strip()
     if not s:return False
+    if re.fullmatch(r'[+−–-]?\s*\d+(?:[.,]\d+)*',s):return False
     if s in OWNER_SCOPE_BUTTONS or s in reminders.BUTTONS or s in ui.INTERFACE_CONTROLS or s.startswith('⏰ '):return True
     if (google_menu.navigation_control(s) or s in google_menu.BUTTONS or s in ui.KEYBOARD_CONTROLS or s in ui.OP_STYLE_CONTROLS or s in ui.PEER_SWITCH or s in ui.RUNNING_SWITCH or s in ui.RUNNING_LINE_SWITCH or s.startswith('Записи месяца ▶️ · ') or s in forwarding_handlers.forwarding_ui.PAIR_SWITCHES):return True
     if re.match(r'^https://docs\.google\.com/spreadsheets/',s,re.I):return True
@@ -2660,6 +2669,19 @@ def _telegram_relay_payload(msg):
         'forward_origin', 'forward_from', 'forward_from_chat',
         'forward_sender_name', 'forward_date', 'is_automatic_forward', 'via_bot')))
 
+
+def _bot_origin(msg):
+    origin=msg.get('forward_origin') or {}
+    return any(bool((x or {}).get('is_bot')) for x in (msg.get('from'),msg.get('via_bot'),msg.get('forward_from'),origin.get('sender_user'))) or bool(msg.get('via_bot'))
+
+def _own_bot_post(msg):
+    sender=msg.get('from') or {}
+    bot_id=BOT_TOKEN.split(':',1)[0]
+    return bool(sender.get('is_bot') and bot_id.isdecimal() and str(sender.get('id'))==bot_id)
+
+def _mini_bot_route_allowed(cid,msg):
+    if _own_bot_post(msg):return False
+    return not _bot_origin(msg) or bool(OWNER_ID and system_routes().get_setting(cid,'forward_bot_messages','0')=='1')
 
 def _content_payload_present(msg, text=''):
     return bool(text or msg.get('caption') or any(k in msg for k in (
@@ -3209,6 +3231,7 @@ def handle_edited_message(msg):
     if _edit_body_header_present(text) or re.search(r'(?m)^✏️UID:',text):return
     if not _telegram_relay_payload(msg) and (_routing_control(text) or text in OWNER_SCOPE_BUTTONS):return
     if not can_finance:
+        if not _mini_bot_route_allowed(cid,msg):return
         rules=system_routes()
         if rules.routes_fast(cid) or (rules._path(cid).is_file() and rules.deliveries(cid,mid)):
             txs=parse_financial_message(text,allow_legacy=FINANCE_LEGACY_INPUT)
@@ -3521,6 +3544,25 @@ def _mini_telegram_input(msg):
         rules=tenant_rules(uid)
         if not rules.account_started() and rules.remember(uid,sender.get('first_name') or str(uid),'private'):MEGA.mark_dirty()
     if human and kind!='channel':remember_for_system_owner(cid,chat,sender)
+    # The owner may send the same archive as to the ordinary bot, or reply /restore.
+    # Only the private system owner sees multi-chat previews; nothing is imported automatically.
+    if human and kind=='private' and system_private(cid,uid):
+        doc=msg.get('document') or {}
+        if doc:
+            try:restore.file_format(str(doc.get('file_name') or ''))
+            except restore.RestoreError:pass
+            else:
+                STORE.mark_control_input(cid,mid)
+                return restore_menu_action(cid,uid,'/restore',{'document':doc},kind)
+        if not relayed:
+            controls={'/restore':'/restore','/restore_confirm':'✅ Подтвердить восстановление','/restore_cancel':'❌ Отмена восстановления','/restore_all':'🌐 Весь архив'}
+            target=controls.get(cmd)
+            if cmd=='/restore_chat':
+                choice=re.fullmatch(r'/restore_chat(?:@[A-Za-z0-9_]+)?\s+(-?\d+)',raw,re.I)
+                if choice:target='📥 Чат '+choice.group(1)
+            if target:
+                STORE.mark_control_input(cid,mid)
+                return restore_menu_action(cid,uid,target,msg.get('reply_to_message'),kind)
     if human and not relayed and raw.startswith('/'):
         if kind=='private' and cmd in ('/start','/app','/help'):
             return mini_app.launch(__import__(__name__),cid,uid)
@@ -3542,6 +3584,7 @@ def _mini_telegram_input(msg):
                  and (can_manage(cid,uid,kind) or (kind in ('group','supergroup') and ALLOW_GROUP_FINANCE)))
     mode=effective_finance_mode(cid,rules) if allowed else 'off'
     routes=unified_routes(cid) if OWNER_ID else []
+    if routes and not _mini_bot_route_allowed(cid,msg):routes=[]
     txs=parse_message_finance(cid,raw) if allowed and mode!='off' else ()
     day=finance_day(msg);inserted=0
     if txs:
@@ -3596,6 +3639,8 @@ def _drop_rapid_webhook_button(update):
     else:
         label=(msg.get('text') or '').strip()
         if not label:return False
+        # Mini App has no numeric Telegram keyboard; each amount is a new operation.
+        if re.fullmatch(r'[+−–-]?\s*\d+(?:[.,]\d+)*',label):return False
         sender=(msg.get('from') or {}).get('id')
         chat_id=(msg.get('chat') or {}).get('id')
         if not sender or chat_id is None:return False
@@ -3625,7 +3670,7 @@ def _boot_diagnostic(update):
         text=render_memory.view(MEGA.transport,cache_counts={"Панели чатов":len(PANEL_UI.states),"Контексты владельцев":len(_TENANT_CONTEXTS),"Сессии Google":len(google_auto.SESSIONS)+len(google_auto.ALL_SESSIONS)+len(google_technical.SESSIONS),"Кэш папок MEGA":len(MEGA.browser_cache)})
     else:
         client=MEGA._rc.status() if MEGA._rc and MEGA.transport=='megacmd' else {}
-        text=(f'⏳ <b>Переправа 2.7.83 — восстановление</b>\nТранспорт: {escape(MEGA.transport)}\n'
+        text=(f'⏳ <b>Переправа 2.7.84 — восстановление</b>\nТранспорт: {escape(MEGA.transport)}\n'
               f'Состояние: {escape(str(status["state"]))}\nЭтап MEGAcmd: {escape(str(client.get("stage","—")))}\n'
               f'Время этапа: {client.get("stage_elapsed_s",0)} с\nПопыток входа: {client.get("login_attempts",0)}\n'
               f'Причина: {escape(str(status["reason"] or "—"))}\nФинансовые изменения пока не принимаются.\n'
@@ -3645,7 +3690,7 @@ class Handler(BaseHTTPRequestHandler):
     def _health(self,with_body):
         if self.path not in {'/health','/','/keepalive'}:
             self.send_error(404);return
-        body=json.dumps({'ok':True,'service':'pereprava-finance','version':'2.7.83','edition':BUILD_NAME,
+        body=json.dumps({'ok':True,'service':'pereprava-finance','version':'2.7.84','edition':BUILD_NAME,
                          'callback_performance':fast_engine.callback_stats(),'google_performance':google_menu.gs.latency_stats(),'restore_ready':BOOT_READY.is_set(),'mega_ready':bool(MEGA.enabled and BOOT_RECOVERY_STATUS['state']=='ready' and MEGA._worker and MEGA._worker.is_alive()),'mega_last_confirmed':int(max(MEGA.last_critical_ok,MEGA.last_full_uploaded)),'mega_last_error':bool(MEGA.last_snapshot_error or MEGA.setup_problem),'recovery_state':BOOT_RECOVERY_STATUS['state'],
                          'recovery_attempt':BOOT_RECOVERY_STATUS['attempt'],'recovery_reason':BOOT_RECOVERY_STATUS['reason'],
                          'recovery_retry_seconds':BOOT_RECOVERY_STATUS['retry_seconds'],
@@ -3713,7 +3758,7 @@ def notify_owner_ready_once():
     now=datetime.now(TZ).strftime('%Y-%m-%d %H:%M:%S %Z')
     commit=escape((os.getenv('RENDER_GIT_COMMIT') or '').strip()[:12] or '—')
     notice=(f'✅ <b>Бот запущен</b>\n'
-            f'🤖 {BUILD_NAME} · Переправа Финансы 2.7.83\n'
+            f'🤖 {BUILD_NAME} · Переправа Финансы 2.7.84\n'
             f'🧩 Интерфейс: {EDITION_DESCRIPTION}\n'
             f'🌐 Webhook: зарегистрирован\n'
             f'🕒 Старт: {now}\n'

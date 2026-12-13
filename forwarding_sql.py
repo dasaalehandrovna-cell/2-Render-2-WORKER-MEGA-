@@ -478,6 +478,7 @@ class ForwardStore:
     def set_setting(self,cid,key,value):
         validators = {
             'finance_mode': lambda v: v in ('off','visible','silent','compact'),
+            'forward_bot_messages': lambda v: v in ('0','1'),
             'unified_owner_id': lambda v: v.isascii() and v.isdecimal() and 0 <= int(v) < 2**52,
             'additional_owner_id': lambda v: v.isascii() and v.isdecimal() and 0 <= int(v) < 2**52,
             'peer_enabled': lambda v: v in ('0','1'),

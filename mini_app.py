@@ -132,6 +132,9 @@ def _data(bot,uid,payload):
     page=payload.get('page',0)
     if type(page) is not int or not 0<=page<=10000:raise ValueError('Неверная страница')
     # Bounded page, no all-ledger load, and no Telegram call on navigation.
+    if not currency:
+        saved=bot.STORE.panel(cid).get('currency')
+        if saved in bot.STORE.currencies(cid):currency=saved
     currency,codes,summary,count,rows,more=bot.STORE.mini_day(cid,day,currency,page=page)
     return {'chat':str(cid),'day':day,'currency':currency,'currencies':codes,'page':page,'more':more,
             'summary':{k:str(v) for k,v in summary.items()},'count':count,
@@ -140,7 +143,7 @@ def _data(bot,uid,payload):
                      'number':r['month_number']} for r in rows]}
 
 
-FULL_ACTIONS=frozenset('menu_open menu_read menu_click menu_input menu_leave forward_owner_set native_picker finance_mode export open_module google google_mode google_report google_period google_repair google_display google_check google_connect_begin google_connect_finish google_disconnect forward forward_set memory settings timer preference mode interface display_setting currency_mode month articles reserve parse_text telegram_edit create edit delete_preview delete assign category_save category_detail reserve_enabled reserve_save reserve_delete form_begin reminder_list reminder_save reminder_state restore_apply restore_cancel restore_prepare'.split())
+FULL_ACTIONS=frozenset('menu_open menu_read menu_click menu_input menu_leave forward_owner_set native_picker finance_mode export open_module google google_mode google_report google_period google_repair google_display google_check google_connect_begin google_connect_finish google_disconnect forward forward_set telegram_currency memory settings timer preference mode interface display_setting currency_mode month articles reserve parse_text telegram_edit create edit delete_preview delete assign category_save category_detail reserve_enabled reserve_save reserve_delete form_begin reminder_list reminder_save reminder_state restore_apply restore_cancel restore_prepare legacy_restore_apply legacy_restore_cancel'.split())
 
 def _integer(value,lo,hi):
     if type(value) is not int or not lo<=value<=hi:raise ValueError('Неверное число')
@@ -164,7 +167,7 @@ def _text_transaction(bot,payload,currency,editing=False):
     from finance_business import parse_financial_message
     raw=payload.get('text')
     if not isinstance(raw,str) or not raw.strip() or len(raw)>1000 or raw.lstrip().startswith('/') or re.search(r'(?m)^\s*(?:@[A-Za-z0-9_]{5,32}\s+)?✏️UID:',raw):raise ValueError('Введите финансовый текст до 1000 символов')
-    txs=bot._parse_edit_transaction(raw,currency) if editing else parse_financial_message(raw,default_currency=currency,allow_legacy=getattr(bot,'FINANCE_LEGACY_INPUT',True))
+    txs=bot._parse_edit_transaction(raw,currency) if editing else parse_financial_message(raw,default_currency=currency,allow_legacy=True)
     if len(txs)!=1:raise ValueError('В тексте не найдена сумма')
     tx=txs[0]
     if editing and (tx.currency!=currency or tx.ambiguous):raise ValueError('Нужна одна однозначная сумма в исходной валюте')
@@ -195,7 +198,7 @@ def _readable(text):
 FORM_KINDS={'create':'edit','edit':'edit','assign':'category','category_save':'category',
             'reserve_save':'reserve','reserve_delete':'reserve','forward_set':'forward','forward_owner_set':'forward',
             'reminder_save':'reminder','reminder_state':'reminder','google_period':'dates',
-            'google_connect_finish':'dates','google_disconnect':'dates','restore_apply':'restore','restore_prepare':'restore'}
+            'google_connect_finish':'dates','google_disconnect':'dates','restore_apply':'restore','restore_prepare':'restore','legacy_restore_apply':'restore'}
 
 
 def _signed(bot,domain,fields):
@@ -421,6 +424,64 @@ def _has_routes(bot,cid):
     return False
 
 
+def legacy_restore_preview(bot,uid,cid,token,source,filename):
+    """Same bounded unpack/inspect as the ordinary bot; no database writes."""
+    import restore, shutil
+    stage=source.parent
+    scope=scope_id(bot,cid)
+    all_allowed=cid==uid and is_owner(bot,uid)
+    try:
+        path,kind=restore.unpack(source,filename,stage)
+        source.unlink()
+        path.rename(stage/'legacy.db')
+        path=stage/'legacy.db'
+        preview=restore.inspect(path,kind,scope,is_owner(bot,uid))
+        digest=bot._file_sha256(path)
+        expires=int(time.time())+max(1,bot.STORE.timers(cid)['restore'] or 180)
+        ticket=_signed(bot,b'MiniLegacyRestore',[uid,cid,scope,token,digest,kind,expires,all_allowed])
+        return {'legacy':True,'token':token,'digest':digest,'kind':kind,'expires':expires,'ticket':ticket,
+                'all_allowed':all_allowed,'map_allowed':bool(is_owner(bot,uid) and preview['kind']=='старый архив bot_state (финансы)'),
+                'records':preview['records'],'zero_records':preview['zero_records'],
+                'chats':[str(x) for x in preview['chats']], 'notice':preview['kind']+' · записи будут добавлены без удаления существующих.'}
+    except BaseException:
+        shutil.rmtree(stage,ignore_errors=True);raise
+
+
+def legacy_restore_action(bot,uid,cid,p):
+    import restore, shutil
+    scope=scope_id(bot,cid)
+    token,digest,kind,expires,ticket,all_allowed=(p.get(k) for k in ('token','digest','kind','expires','ticket','all_allowed'))
+    if (not isinstance(token,str) or not re.fullmatch('[0-9a-f]{32}',token) or not isinstance(digest,str) or not re.fullmatch('[0-9a-f]{64}',digest)
+        or kind not in ('sqlite','csv') or type(expires) is not int or type(all_allowed) is not bool or not isinstance(ticket,str)
+        or not hmac.compare_digest(ticket,_signed(bot,b'MiniLegacyRestore',[uid,cid,scope,token,digest,kind,expires,all_allowed]))):raise ValueError('Неверное подтверждение архива.')
+    root=_restore_root(bot);stage=root/f'{uid}_{cid}_{token}'
+    if p['action']=='legacy_restore_cancel':shutil.rmtree(stage,ignore_errors=True);return {'notice':'Восстановление отменено.'}
+    if expires<=time.time():raise ValueError('Подтверждение истекло. Загрузите архив заново.')
+    mode=p.get('scope','current')
+    if mode not in ('current','all','mapped') or (mode=='all' and not (all_allowed and cid==uid and is_owner(bot,uid))):raise PermissionError('Нет доступа ко всему архиву.')
+    source_cid=None
+    if mode=='mapped':
+        value=p.get('source_chat')
+        if not is_owner(bot,uid) or not isinstance(value,str) or not re.fullmatch(r'-?[1-9][0-9]{0,18}',value):raise PermissionError('Недоступный исходный чат.')
+        source_cid=int(value)
+    claimed=root/f'legacy_{uid}_{cid}_{token}'
+    with bot.RESTORE_MUTEX:
+        if bot.RESTORE_BUSY or bot.RESTORE_ACTIVE_JOBS:raise RuntimeError('Восстановление уже выполняется.')
+        try:stage.rename(claimed)
+        except OSError:raise ValueError('Архив уже использован или удалён.') from None
+        bot.RESTORE_BUSY.add(cid);bot.RESTORE_ACTIVE_JOBS[cid]={'scope':mode}
+    try:
+        path=claimed/'legacy.db'
+        if bot._file_sha256(path)!=digest:raise ValueError('Файл изменился.')
+        outcome=restore.perform(bot.STORE.physical_storage(),path,kind,scope,mode=='all',source_cid=source_cid)
+        bot.tenant_rules(uid).refresh_historical();bot.MEGA.mark_dirty();bot.MEGA.snapshot_now()
+        return {'notice':f'Добавлено: {outcome["inserted"]}; нулевых: {outcome["zero"]}; пропущено дублей: {outcome["skipped"]}. Существующие записи сохранены.', 'records':outcome['total']}
+    finally:
+        shutil.rmtree(claimed,ignore_errors=True)
+        with bot.RESTORE_MUTEX:
+            bot.RESTORE_BUSY.discard(cid);bot.RESTORE_ACTIVE_JOBS.pop(cid,None)
+
+
 def web_restore_action(bot,uid,cid,p):
     import shutil, tempfile
     from pathlib import Path
@@ -557,7 +618,7 @@ def _module(bot,cid,uid,action,p):
         src=int(p.get('source',uid));dst=int(p.get('target',0))
         if src!=dst and dst and rules.registered(src) and rules.registered(dst):route=rules.get_route(src,dst)
         else:route=None
-        return {'chats':chats,'route':route,'primary':is_owner(bot,uid),'additional_owner':rules.get_setting(bot.OWNER_ID,'additional_owner_id','0') if is_owner(bot,uid) else None}
+        return {'chats':chats,'route':route,'bot_messages':rules.get_setting(src,'forward_bot_messages','0')=='1' if rules.registered(src) else False,'primary':is_owner(bot,uid),'additional_owner':rules.get_setting(bot.OWNER_ID,'additional_owner_id','0') if is_owner(bot,uid) else None}
     if action=='forward_owner_set':
         if not is_owner(bot,uid) or not uid:raise PermissionError('Только системный владелец.')
         old=p.get('expected');new=p.get('owner')
@@ -577,6 +638,9 @@ def _module(bot,cid,uid,action,p):
     if action=='forward_set':
         if not bot.forwarding_owner(uid):raise PermissionError('Нет прав пересылки.')
         rules=bot.system_routes();src=int(p['source']);dst=int(p['target']);kind=p['kind'];enabled=p['enabled']
+        if kind=='bots':
+            if not rules.registered(src) or type(enabled) is not bool:raise ValueError('Недоступный источник')
+            rules.set_setting(src,'forward_bot_messages','1' if enabled else '0');bot.MEGA.mark_dirty();return {'notice':'Пересылка сообщений от ботов сохранена.'}
         if src==dst or not rules.registered(src) or not rules.registered(dst) or kind not in ('finance','normal') or type(enabled) is not bool:raise ValueError('Недоступная связь')
         rules.set_route(src,dst,kind,enabled);bot.MEGA.mark_dirty();return {'notice':'Связь сохранена.'}
     if action=='memory':
@@ -752,9 +816,16 @@ def full_data(bot,uid,p,cid):
     if action.startswith('reminder_'):return reminder_api(bot,uid,cid,p)
     if action in ('google_period','google_repair','google_display','google_check','google_connect_begin','google_connect_finish','google_disconnect'):return google_extra(bot,cid,uid,action,p)
     if action=='restore_apply' and (scope_id(bot,cid)!=cid or (hasattr(bot,'shared_peer') and bot.shared_peer() and cid==bot.OWNER_ID)):raise ValueError('Общий контур: используйте комплект восстановления двух серверов.')
+    if action in ('legacy_restore_apply','legacy_restore_cancel'):return legacy_restore_action(bot,uid,cid,p)
     if action in ('restore_apply','restore_cancel','restore_prepare'):return web_restore_action(bot,uid,cid,p)
     if action in ('export','open_module','google','google_mode','google_report','forward','forward_set','forward_owner_set','native_picker','memory'):
         return _module(bot,cid,uid,action,p)
+    if action=='telegram_currency':
+        currency=s.validate_currency(p.get('currency','ARS'))
+        if currency not in (s.currencies(cid) or ['ARS']):raise ValueError('Выберите существующую валюту')
+        if s.panel(cid).get('currency')!=currency:
+            s.update_panel(cid,currency=currency);bot.MEGA.mark_dirty()
+        return {'notice':'Валюта ввода Telegram сохранена.'}
     if action=='settings':
         panel=s.panel(cid);values=(TIMEOUT_CONTEXT.get() or (cid,s.timers(cid)))[1]
         return {'timers':[{'key':k,'label':v[0],'value':values[k],'min':v[2],'max':v[3]} for k,v in TIMER_SPECS.items()],
@@ -883,7 +954,13 @@ async def dispatch(bot,request,heavy=None):
             cid=int(request.headers.get('X-Chat-Id','0'))
             if not allowed(bot,uid,cid):raise PermissionError('Нет доступа к чату.')
             if restore_scope_busy(bot,cid):raise RuntimeError('Восстановление уже выполняется')
-            if request.content_type!='application/zip' or request.content_length is None or not 0<request.content_length<=40*1024*1024:raise ValueError('Загрузите ZIP размером до 40 МиБ.')
+            from urllib.parse import unquote
+            import restore
+            filename=unquote(request.headers.get('X-File-Name','archive.zip'))
+            legacy=not filename.lower().endswith('.zip')
+            if legacy:restore.file_format(filename)
+            limit=restore.MAX_ARCHIVE_BYTES if legacy else 40*1024*1024
+            if request.content_type not in ('application/zip','application/octet-stream') or request.content_length is None or not 0<request.content_length<=limit:raise ValueError('Недопустимый размер или тип архива.')
             root=_restore_root(bot);token=uuid.uuid4().hex
             for old in root.glob(f'{uid}_{cid}_*'):
                 if time.time()-old.stat().st_mtime>7200:shutil.rmtree(old,ignore_errors=True)
@@ -893,10 +970,12 @@ async def dispatch(bot,request,heavy=None):
                 with source.open('xb') as f:
                     async for block in request.content.iter_chunked(256*1024):
                         size+=len(block)
-                        if size>40*1024*1024:raise ValueError('Архив слишком большой.')
+                        if size>limit:raise ValueError('Архив слишком большой.')
                         f.write(block)
                 if size!=request.content_length:raise ValueError('Неполный архив.')
-                result=await (heavy.run(restore_preview,bot,uid,cid,token,source) if heavy else asyncio.to_thread(restore_preview,bot,uid,cid,token,source))
+                fn=legacy_restore_preview if legacy else restore_preview
+                args=(bot,uid,cid,token,source,filename) if legacy else (bot,uid,cid,token,source)
+                result=await (heavy.run(fn,*args) if heavy else asyncio.to_thread(fn,*args))
                 # One-shot expiry; no polling or per-user threads.
                 transport=getattr(bot.TG,'transport',None)
                 if transport:transport.later(max(0,result['expires']-time.time()),lambda:shutil.rmtree(stage,ignore_errors=True))
@@ -905,7 +984,7 @@ async def dispatch(bot,request,heavy=None):
                 shutil.rmtree(stage,ignore_errors=True);raise
         if request.content_type!='application/json' or request.content_length is None or not 0<request.content_length<=16384:raise ValueError('Некорректный запрос')
         payload=await request.json()
-        slow=isinstance(payload,dict) and payload.get('action') in ('export','restore_apply','restore_prepare','google_report','google_check','google_period','google_repair')
+        slow=isinstance(payload,dict) and payload.get('action') in ('export','restore_apply','restore_prepare','legacy_restore_apply','google_report','google_check','google_period','google_repair')
         result=await (heavy.run(data,bot,uid,payload) if heavy and slow else asyncio.to_thread(data,bot,uid,payload))
         return web.json_response(result,headers=headers)
     except PermissionError as exc:return web.json_response({'error':str(exc)},status=403,headers=headers)

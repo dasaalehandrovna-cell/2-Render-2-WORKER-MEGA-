@@ -62,7 +62,7 @@ class FullApp(unittest.TestCase):
             with self.assertRaises(PermissionError):self.api(action)
     def test_forward_registered_scope(self):
         self.bot.forwarding_owner=lambda uid:True
-        rules=SimpleNamespace(registered=lambda cid:cid in (1234,5678),known_chats=lambda:[{'chat_id':1234,'title':'A'},{'chat_id':5678,'title':'B'}],get_route=lambda *a:{'normal_enabled':0,'finance_enabled':1},set_route=Mock());self.bot.system_routes=lambda:rules
+        rules=SimpleNamespace(registered=lambda cid:cid in (1234,5678),known_chats=lambda:[{'chat_id':1234,'title':'A'},{'chat_id':5678,'title':'B'}],get_route=lambda *a:{'normal_enabled':0,'finance_enabled':1},get_setting=lambda cid,key,default:default,set_route=Mock());self.bot.system_routes=lambda:rules
         self.assertEqual(self.api('forward',source='1234',target='5678')['route']['finance_enabled'],1)
         self.api('forward_set',source='1234',target='5678',kind='finance',enabled=False);rules.set_route.assert_called_once_with(1234,5678,'finance',False)
         with self.assertRaises(ValueError):self.api('forward_set',source='1234',target='999',kind='finance',enabled=True)
