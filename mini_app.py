@@ -143,7 +143,7 @@ def _data(bot,uid,payload):
                      'number':r['month_number']} for r in rows]}
 
 
-FULL_ACTIONS=frozenset('menu_open menu_read menu_click menu_input menu_leave forward_owner_set native_picker finance_mode export open_module google google_mode google_report google_period google_repair google_display google_check google_connect_begin google_connect_finish google_disconnect forward forward_set telegram_currency memory settings timer preference mode interface display_setting currency_mode month articles reserve parse_text telegram_edit create edit delete_preview delete assign category_save category_detail reserve_enabled reserve_save reserve_delete form_begin reminder_list reminder_save reminder_state restore_apply restore_cancel restore_prepare legacy_restore_apply legacy_restore_cancel'.split())
+FULL_ACTIONS=frozenset('menu_open menu_read menu_click menu_input menu_leave forward_owner_set native_picker finance_mode export open_module google google_mode google_report google_period google_repair google_display google_check google_connect_begin google_connect_finish google_disconnect forward forward_set telegram_currency memory settings timer preference mode interface display_setting currency_mode month articles reserve parse_text telegram_edit create edit delete_preview delete assign category_save category_detail reserve_enabled reserve_save reserve_delete form_begin reminder_list reminder_save reminder_state restore_apply restore_cancel restore_prepare restore_direct legacy_restore_apply legacy_restore_cancel'.split())
 
 def _integer(value,lo,hi):
     if type(value) is not int or not lo<=value<=hi:raise ValueError('Неверное число')
@@ -198,7 +198,7 @@ def _readable(text):
 FORM_KINDS={'create':'edit','edit':'edit','assign':'category','category_save':'category',
             'reserve_save':'reserve','reserve_delete':'reserve','forward_set':'forward','forward_owner_set':'forward',
             'reminder_save':'reminder','reminder_state':'reminder','google_period':'dates',
-            'google_connect_finish':'dates','google_disconnect':'dates','restore_apply':'restore','restore_prepare':'restore','legacy_restore_apply':'restore'}
+            'google_connect_finish':'dates','google_disconnect':'dates','restore_apply':'restore','restore_prepare':'restore','restore_direct':'restore','legacy_restore_apply':'restore'}
 
 
 def _signed(bot,domain,fields):
@@ -358,6 +358,12 @@ def restore_access(bot,uid,cid):
     return allowed(bot,uid,cid) or (is_owner(bot,uid) and hasattr(bot,'system_owner_ids') and cid in bot.system_owner_ids())
 
 
+def directive_owner(bot,uid,cid):
+    # Server administrator only; a secondary owner or group admin must never
+    # use an archive to bypass the tenant access boundary.
+    return type(uid) is int and uid>0 and uid==cid==bot.OWNER_ID
+
+
 def restore_preview(bot,uid,cid,token,source):
     """Verify a compact business ZIP on disk; never install arbitrary uploaded files."""
     import shutil, zipfile
@@ -374,7 +380,9 @@ def restore_preview(bot,uid,cid,token,source):
             manifest=json.loads(z.read('manifest.json'))
             if manifest.get('kind')!='pereprava_business_v2':raise ValueError('Нужен компактный бизнес-ZIP Переправы.')
             ids=manifest.get('chat_ids',[])
-            if not isinstance(ids,list) or any(type(i) is not int or not restore_access(bot,uid,i) for i in ids):raise PermissionError('В архиве есть чужие чаты.')
+            if not isinstance(ids,list) or any(type(i) is not int or not i or abs(i)>=2**52 for i in ids):raise ValueError('Некорректные ID чатов в архиве.')
+            direct=directive_owner(bot,uid,cid)
+            if not direct and any(not restore_access(bot,uid,i) for i in ids):raise PermissionError('В архиве есть чужие чаты. Откройте личный Mini App основного владельца для директивного восстановления.')
         count=restore.import_full(source,out)
         finance=out/f'chat_{cid}'/'finance.sqlite3'
         records=0;linked=False
@@ -394,6 +402,11 @@ def restore_preview(bot,uid,cid,token,source):
             with closing(restore.ro_sqlite(f)) as db:
                 if db.execute('SELECT 1 FROM routes WHERE dest_chat=? AND (normal_enabled=1 OR finance_enabled=1) LIMIT 1',(cid,)).fetchone() or db.execute('SELECT 1 FROM deliveries WHERE dest_chat=? LIMIT 1',(cid,)).fetchone():archived_linked=True
         eligible=finance.is_file() and cid==uid and scope_id(bot,cid)==cid and not (hasattr(bot,'shared_peer') and bot.shared_peer() and cid==bot.OWNER_ID) and not linked and not local_linked and not archived_linked and not _has_routes(bot,cid)
+        if direct:
+            records=0
+            for archived_finance in out.glob('chat_*/finance.sqlite3'):
+                with closing(restore.ro_sqlite(archived_finance)) as db:
+                    records+=db.execute('SELECT COUNT(*) FROM ledger').fetchone()[0]
         archive_digest=bot._file_sha256(source)
         digest=bot._file_sha256(finance) if finance.is_file() else archive_digest;expires=int(time.time())+bot.STORE.timers(cid)['restore']
         # Original compact archive remains staged only until confirmation or expiration.
@@ -401,7 +414,7 @@ def restore_preview(bot,uid,cid,token,source):
         shutil.rmtree(out)
         ticket=_signed(bot,b'MiniRestore',[uid,cid,scope_id(bot,cid),token,digest,expires,eligible])
         full_ticket=_signed(bot,b'MiniRestoreFull',[uid,cid,scope_id(bot,cid),token,archive_digest,expires])
-        return {'token':token,'digest':digest,'expires':expires,'ticket':ticket,'eligible':eligible,'records':records,'modules':count,'archive_digest':archive_digest,'full_ticket':full_ticket,'notice':'Архив проверен. Можно подготовить полный комплект для остановленных серверов.'}
+        return {'token':token,'digest':digest,'expires':expires,'ticket':ticket,'eligible':eligible,'records':records,'modules':count,'archive_digest':archive_digest,'full_ticket':full_ticket,'direct_allowed':direct,'chat_count':len(ids),'chat_ids':[str(i) for i in ids] if direct else [],'notice':('Архив проверен. Основной владелец может строго заменить локальные модули всех чатов архива.' if direct else 'Архив проверен. Можно подготовить полный комплект для остановленных серверов.')}
 
     except BaseException:
         shutil.rmtree(stage,ignore_errors=True);raise
@@ -493,10 +506,13 @@ def web_restore_action(bot,uid,cid,p):
     if not isinstance(token,str) or not re.fullmatch('[0-9a-f]{32}',token) or not isinstance(digest,str) or not re.fullmatch('[0-9a-f]{64}',digest) or type(expires) is not int or type(eligible) is not bool or not isinstance(ticket,str) or not hmac.compare_digest(ticket,_signed(bot,b'MiniRestore',[uid,cid,scope_id(bot,cid),token,digest,expires,eligible])):raise ValueError('Неверное подтверждение архива.')
     root=_restore_root(bot);stage=root/f'{uid}_{cid}_{token}'
     if p['action']=='restore_cancel':shutil.rmtree(stage,ignore_errors=True);return {'notice':'Восстановление отменено.'}
-    if p['action']=='restore_prepare':
+    if p['action'] in ('restore_prepare','restore_direct'):
         import zipfile
         archive_digest=p.get('archive_digest');full_ticket=p.get('full_ticket')
         if expires<=time.time() or not isinstance(archive_digest,str) or not re.fullmatch('[0-9a-f]{64}',archive_digest) or not isinstance(full_ticket,str) or not hmac.compare_digest(full_ticket,_signed(bot,b'MiniRestoreFull',[uid,cid,scope_id(bot,cid),token,archive_digest,expires])):raise ValueError('Подтверждение архива истекло.')
+        if p['action']=='restore_direct':
+            if not directive_owner(bot,uid,cid):raise PermissionError('Директивное восстановление доступно только основному владельцу в личном чате.')
+            return directive_restore(bot,uid,cid,stage,archive_digest,token)
         claimed=root/f'prepare_{uid}_{cid}_{token}'
         try:stage.rename(claimed)
         except OSError:raise ValueError('Архив уже использован или удалён.') from None
@@ -505,7 +521,7 @@ def web_restore_action(bot,uid,cid,p):
             if bot._file_sha256(source)!=archive_digest:raise ValueError('Архив изменился.')
             with zipfile.ZipFile(source) as z:
                 ids=json.loads(z.read('manifest.json'))['chat_ids']
-                if any(not restore_access(bot,uid,i) for i in ids):raise PermissionError('Доступ к чатам изменился.')
+                if not directive_owner(bot,uid,cid) and any(not restore_access(bot,uid,i) for i in ids):raise PermissionError('Доступ к чатам изменился.')
             out=claimed/'install';report=restore.prepare_install(source,out)
             bundle=claimed/'install.zip'
             with zipfile.ZipFile(bundle,'w',zipfile.ZIP_DEFLATED,compresslevel=4) as z:
@@ -558,6 +574,110 @@ def web_restore_action(bot,uid,cid,p):
     finally:
         shutil.rmtree(claimed,ignore_errors=True)
         with bot.RESTORE_MUTEX:bot.RESTORE_BUSY.discard(cid)
+
+def directive_restore(bot,uid,cid,stage,digest,token):
+    """Administrator-confirmed, scoped replacement of local business tables.
+
+    Original physical chat IDs are retained. Never install SQL/schema from an
+    upload into live files. The separate reminder server is not modified.
+    All target writes are reserved and validated before the first commit.
+    """
+    import shutil, zipfile
+    from pathlib import Path
+    from contextlib import ExitStack, closing
+    from critical_sql import BUSINESS_TABLES,_ident
+    from critical_recovery import rebuild_finance
+    import restore
+    if not directive_owner(bot,uid,cid):raise PermissionError('Только основной владелец.')
+    claimed=_restore_root(bot)/f'direct_{uid}_{cid}_{token}'
+    with bot.RESTORE_MUTEX:
+        if bot.RESTORE_BUSY or getattr(bot,'RESTORE_ACTIVE_JOBS',{}):raise RuntimeError('Восстановление уже выполняется.')
+        try:stage.rename(claimed)
+        except OSError:raise ValueError('Архив уже использован или удалён.') from None
+        bot.RESTORE_BUSY.add(cid);bot.RESTORE_ACTIVE_JOBS[cid]={'scope':'all'}
+    committed=0;backup_sent=False
+    try:
+        source=claimed/'upload.zip'
+        if bot._file_sha256(source)!=digest:raise ValueError('Архив изменился.')
+        with zipfile.ZipFile(source) as z:
+            manifest=json.loads(z.read('manifest.json'))
+            ids=manifest['chat_ids']
+        out=claimed/'verified_all';restore.import_full(source,out)
+        modules=sorted(out.glob('chat_*/*.sqlite3'))
+        if not modules:raise ValueError('В архиве нет локальных модулей.')
+        if len(modules)>100:raise ValueError('Более 100 модулей: используйте полный офлайн-комплект.')
+        raw=bot.STORE.physical_storage();rules=bot.system_routes()
+        # Only affected existing chat IDs are backed up; unrelated chats are untouched.
+        live_ids={int(f.parent.name[5:]) for f in modules if (Path(raw.root)/f.relative_to(out)).is_file()}
+        with ExitStack() as stack:
+            plans=[]
+            for f in modules:
+                target=int(f.parent.name[5:]);module=f.stem
+                if target not in ids or module not in BUSINESS_TABLES:raise ValueError('Некорректная область архива.')
+                db=stack.enter_context(closing(rules.connect(target) if module=='forwarding' else raw.connect(target,module)))
+                src=stack.enter_context(closing(restore.ro_sqlite(f)))
+                src.execute('PRAGMA trusted_schema=OFF')
+                tables=BUSINESS_TABLES[module]
+                order=([t for t in ('categories','category_keywords','currency_history','ledger') if t in tables]+[t for t in tables if t not in ('categories','category_keywords','currency_history','ledger')]) if module=='finance' else list(tables)
+                columns={}
+                for t in order:
+                    local=[x[1] for x in db.execute('PRAGMA table_info('+_ident(t)+')')]
+                    archived=[x[1] for x in src.execute('PRAGMA table_info('+_ident(t)+')')]
+                    if not local or set(local)!=set(archived):raise ValueError('Схема архива отличается: '+module+'/'+t+'. Нужен офлайн-комплект.')
+                    columns[t]=','.join(_ident(c) for c in local)
+                db.execute('BEGIN IMMEDIATE')
+                stack.callback(lambda d=db:d.rollback() if d.in_transaction else None)
+                plans.append((target,module,db,src,order,columns))
+            if live_ids:
+                backup=claimed/'pre_restore.zip';restore.export_business(raw.root,backup,live_ids)
+                ack=bot.TG.send_document_from_path(uid,'pre_restore_direct.zip',backup,caption='Резервная копия до директивного восстановления')
+                if not isinstance(ack,dict) or not ack.get('message_id'):raise RuntimeError('Telegram не подтвердил резервную копию. Данные не заменены.')
+                backup_sent=True
+            for target,module,db,src,order,columns in plans:
+                # A restore is not a change of server identity or a request to
+                # connect an old external workbook. Preserve existing local ACL
+                # settings and Google binding; new group ownership retains its
+                # original archived tenant ID (never remapped to the importer).
+                keep={}
+                if module=='forwarding':
+                    keep=dict(db.execute("SELECT key,value FROM settings WHERE key IN ('additional_owner_id','unified_owner_id','tenant_owner_id','google_spreadsheet_id') OR key LIKE 'unified_actor:%'"))
+                for t in reversed(order):db.execute('DELETE FROM '+_ident(t))
+                for t in order:
+                    names=columns[t];n=len(list(db.execute('PRAGMA table_info('+_ident(t)+')')))
+                    sql='SELECT '+names+' FROM '+_ident(t)
+                    if module=='forwarding' and t=='settings':
+                        sql+=" WHERE key NOT IN ('additional_owner_id','unified_owner_id','google_spreadsheet_id') AND key NOT LIKE 'unified_actor:%'"
+                    db.executemany('INSERT INTO '+_ident(t)+'('+names+') VALUES('+','.join('?' for _ in range(n))+')',src.execute(sql))
+                if keep:db.executemany('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',keep.items())
+                if module=='finance':rebuild_finance(db)
+                if db.execute('PRAGMA foreign_key_check').fetchone():raise ValueError('Нарушены связи базы: '+str(target)+'/'+module)
+            for _,_,db,_,_,_ in plans:
+                db.commit();committed+=1
+        # Cache invalidation is essential for historical/new groups and owner routing.
+        stores=[rules]+[x.get('rules') for x in getattr(bot,'_TENANT_CONTEXTS',{}).values() if isinstance(x,dict)]
+        for r in stores:
+            if r is None or getattr(r,'root',None)!=raw.root:continue
+            r.refresh_historical()
+            for name in ('known_cache','_unregistered_cache','observed_cache','mode_cache','catalog_cache'):
+                cache=getattr(r,name,None)
+                if cache is not None:cache.clear()
+            r._disabled_cache=None;r._account_started=None
+        if hasattr(bot,'tenant_directory'):bot.tenant_directory()._cached.clear()
+        bot.MEGA.mark_dirty();bot.MEGA.snapshot_now('direct_restore')
+        rem=len(list(out.glob('reminders/chat_*.json')))
+        return {'notice':f'Директивно восстановлено модулей: {committed}; чатов: {len({int(f.parent.name[5:]) for f in modules})}. Исходные ID сохранены. Напоминалка не изменена.', 'modules':committed,'reminder_chats':rem,'backup_sent':backup_sent}
+    except Exception as exc:
+        if committed:
+            # Per-module commits are not crash-atomic across separate WAL files.
+            # Do not claim success after a partial commit; retain pre-restore ZIP.
+            bot.MEGA.mark_dirty()
+            raise ValueError(f'Восстановление прервано после {committed} модулей. Используйте pre_restore_direct.zip для отката. Причина: {str(exc)[:100]}') from exc
+        raise
+    finally:
+        shutil.rmtree(claimed,ignore_errors=True)
+        with bot.RESTORE_MUTEX:
+            bot.RESTORE_BUSY.discard(cid);bot.RESTORE_ACTIVE_JOBS.pop(cid,None)
+
 
 def _module(bot,cid,uid,action,p):
     # Services with Telegram-specific prompts retain their existing authentic workflow.
@@ -817,7 +937,7 @@ def full_data(bot,uid,p,cid):
     if action in ('google_period','google_repair','google_display','google_check','google_connect_begin','google_connect_finish','google_disconnect'):return google_extra(bot,cid,uid,action,p)
     if action=='restore_apply' and (scope_id(bot,cid)!=cid or (hasattr(bot,'shared_peer') and bot.shared_peer() and cid==bot.OWNER_ID)):raise ValueError('Общий контур: используйте комплект восстановления двух серверов.')
     if action in ('legacy_restore_apply','legacy_restore_cancel'):return legacy_restore_action(bot,uid,cid,p)
-    if action in ('restore_apply','restore_cancel','restore_prepare'):return web_restore_action(bot,uid,cid,p)
+    if action in ('restore_apply','restore_cancel','restore_prepare','restore_direct'):return web_restore_action(bot,uid,cid,p)
     if action in ('export','open_module','google','google_mode','google_report','forward','forward_set','forward_owner_set','native_picker','memory'):
         return _module(bot,cid,uid,action,p)
     if action=='telegram_currency':
@@ -984,7 +1104,7 @@ async def dispatch(bot,request,heavy=None):
                 shutil.rmtree(stage,ignore_errors=True);raise
         if request.content_type!='application/json' or request.content_length is None or not 0<request.content_length<=16384:raise ValueError('Некорректный запрос')
         payload=await request.json()
-        slow=isinstance(payload,dict) and payload.get('action') in ('export','restore_apply','restore_prepare','legacy_restore_apply','google_report','google_check','google_period','google_repair')
+        slow=isinstance(payload,dict) and payload.get('action') in ('export','restore_apply','restore_prepare','restore_direct','legacy_restore_apply','google_report','google_check','google_period','google_repair')
         result=await (heavy.run(data,bot,uid,payload) if heavy and slow else asyncio.to_thread(data,bot,uid,payload))
         return web.json_response(result,headers=headers)
     except PermissionError as exc:return web.json_response({'error':str(exc)},status=403,headers=headers)
