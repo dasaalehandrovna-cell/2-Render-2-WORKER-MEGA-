@@ -15,3 +15,11 @@ button,select,input{border:1px solid var(--border);border-radius:11px}button{bac
 
 /* 2.7.83: text parser preview */
 .parse-preview{padding:12px;border:1px solid var(--line,#888);border-radius:10px;white-space:pre-wrap;overflow-wrap:anywhere;}
+
+/* 2.7.87: per-user application presentation, independent of Telegram keyboard. */
+#access-role{margin:8px 0 0;padding:6px 10px;border:1px solid var(--soft-border);border-radius:8px;color:var(--hint);font-size:12px}
+#dayview.no-edit .selection-bar,#dayview.no-edit #delete,#dayview.no-edit .record input,#dayview.no-create #new,#dayview.no-create #new-text,#dayview.no-create .input-hint{display:none!important}
+#dayview[data-layout=compact] .record{padding:7px 9px;margin:4px 0;gap:5px;border-radius:6px}#dayview[data-layout=compact] .record .bar{padding-top:4px}#dayview[data-layout=compact] .record .bar button{min-height:32px;padding:4px 8px}
+#dayview[data-layout=table] .record{display:grid;grid-template-columns:24px minmax(0,1fr) auto;align-items:center;gap:6px;border:0;border-bottom:1px solid var(--border);border-radius:0;margin:0;padding:9px 5px}#dayview[data-layout=table] .record .bar{grid-column:1/-1;justify-content:end;border:0;padding:0}#dayview[data-layout=table].no-edit .record{grid-template-columns:minmax(0,1fr) auto}
+#dayview.plain-amount .record strong,#dayview.plain-amount .totals strong{font-weight:500}#dayview.hide-categories .record-category{display:none}#dayview.balance-only .sticky,#dayview.balance-only #operations,#dayview.balance-only .pagination,#dayview.balance-only .totals .tile:not(.wide){display:none}#dayview.summary-bottom #totals{margin:16px 0 0}
+.settings-group>h2{margin:0 0 10px}.settings-group>label{display:flex;justify-content:space-between;align-items:center;gap:12px;border-top:1px solid var(--soft-border);padding:10px 0;margin:0}.settings-group>label select{width:48%;min-width:110px}.settings-group>button{width:100%;margin:6px 0}

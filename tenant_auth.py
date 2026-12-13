@@ -69,3 +69,42 @@ class TenantDirectory:
                 db.execute("INSERT INTO settings(key,value) VALUES('tenant_owner_id',?)",(str(uid),))
         self._cached[cid]=uid
         return previous is None
+
+# Mini App access grants live in the same per-group journalled settings module.
+# No grants for private chats, no implicit grant to Telegram group administrators.
+GROUP_ROLES=frozenset(('admin','accountant','operator','viewer'))
+ROLE_PREFIX='mini_role:'
+
+def group_roles(directory,cid):
+    cid=int(cid)
+    if cid>=0:return {}
+    path=directory._file(cid)
+    if not path.is_file():return {}
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True,timeout=1)) as db:
+            return {int(k[len(ROLE_PREFIX):]):v for k,v in db.execute("SELECT key,value FROM settings WHERE key GLOB 'mini_role:*'") if k[len(ROLE_PREFIX):].isdigit() and v in GROUP_ROLES}
+    except sqlite3.Error:return {}
+
+def group_role(directory,cid,uid):
+    if int(cid)>=0:return None
+    path=directory._file(cid)
+    if not path.is_file():return None
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True,timeout=1)) as db:
+            row=db.execute('SELECT value FROM settings WHERE key=?',(ROLE_PREFIX+str(int(uid)),)).fetchone()
+            return row[0] if row and row[0] in GROUP_ROLES else None
+    except sqlite3.Error:return None
+
+def set_group_role(rules,cid,uid,role,*,expected=None,actor=None):
+    if int(cid)>=0 or not 0<int(uid)<2**52 or role not in GROUP_ROLES|{''}:raise ValueError('Некорректная роль или ID')
+    with rules.connection(cid) as db:
+        db.execute('BEGIN IMMEDIATE')
+        key=ROLE_PREFIX+str(int(uid))
+        if actor is not None:
+            row=db.execute('SELECT value FROM settings WHERE key=?',(ROLE_PREFIX+str(int(actor)),)).fetchone()
+            if not row or row[0]!='admin':raise PermissionError('Права администратора отозваны.')
+        if expected is not None:
+            row=db.execute('SELECT value FROM settings WHERE key=?',(key,)).fetchone()
+            if (row[0] if row else '')!=expected:raise ValueError('Права изменились. Обновите список.')
+        if role:db.execute('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(key,role))
+        else:db.execute('DELETE FROM settings WHERE key=?',(key,))

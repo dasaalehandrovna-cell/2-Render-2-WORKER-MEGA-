@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Переправа Финансы 2.7.86 — independent Mini App edition."""
+"""Переправа Финансы 2.7.87 — independent Mini App edition."""
 import asyncio
 import csv
 import hashlib
@@ -240,25 +240,12 @@ class Telegram:
 TG=Telegram(BOT_TOKEN)
 
 def _forward_panel_changed(cid):
-    # A linked financial record must not force a visible finance panel when silent.
-    rules=chat_rules(cid)
-    if not rules or effective_finance_mode(cid,rules) not in ('visible','compact'):return
-    selected=STORE.panel(cid).get('currency') or 'ARS'
-    if STORE.currency_view_mode(cid,selected,effective_finance_mode(cid,rules))=='silent':return
-    try:
-        panel=STORE.panel(cid)
-        if panel.get('message_id'):
-            screen=panel.get('view_screen')
-            if screen in ('day','day_full'):
-                render(cid,bump_after=True)
-            elif screen in ('month','running','operations','category','articles_report','reserve'):
-                render(cid)
-    except Exception:
-        LOG.exception('Forward-linked finance panel update failed %s',cid)
+    # Mini App fetches its journal on navigation/refresh. No Telegram panel.
+    return None
+
 
 def _linked_panel_changed(cid):
-    _forward_panel_changed(cid)
-    refresh_shared_peer(cid)
+    return None
 
 FWD_ENGINE=ForwardEngine(FWD,STORE,TG,MEGA.mark_dirty,_linked_panel_changed)
 
@@ -390,18 +377,8 @@ def unified_routes(cid):
 
 
 def refresh_shared_peer(cid):
-    other=shared_peer()
-    if not other or int(cid) not in (int(OWNER_ID),other):return
-    dest=other if int(cid)==OWNER_ID else OWNER_ID
-    store=STORE
-    def work():
-        try:
-            if STORE is not store or shared_peer()!=other:return
-            if STORE._file(dest,'ui').is_file() and STORE.panel(dest).get('view_screen') in ('day','day_full','month','running','operations','articles_report','category','reserve'):
-                _forward_panel_changed(dest)
-        except Exception:LOG.exception('Shared owner panel refresh failed')
-    if isinstance(TG,Telegram) and TG.transport:TG.transport.later(0,work)
-    else:work()
+    # Shared business data is already committed; no legacy panel refresh task.
+    return None
 
 
 def system_routes():
@@ -883,6 +860,7 @@ def panel_write(cid,text,markup,force_keyboard=False,*,generation=None,bump=Fals
 
 def render(cid,*,force_keyboard=False,notice='',generation=None,bump=False,bump_after=False,on_published=None,keyboard_only=False,anchor=None):
     capture=mini_app.MENU_CAPTURE.get()
+    if capture is None or capture.get('cid')!=cid:return None
     if generation is None:generation=0 if capture is not None and capture["cid"]==cid else PANEL_UI.begin(STORE,cid)
     started=time.perf_counter()
     panel=STORE.panel(cid)
@@ -3230,6 +3208,9 @@ def handle_edited_message(msg):
     text=(msg.get('text') or msg.get('caption') or '').strip()
     if _edit_body_header_present(text) or re.search(r'(?m)^✏️UID:',text):return
     if not _telegram_relay_payload(msg) and (_routing_control(text) or text in OWNER_SCOPE_BUTTONS):return
+    if human and kind in ('group','supergroup'):
+        from tenant_auth import group_role
+        if group_role(tenant_directory(),cid,uid)=='viewer':return
     if not can_finance:
         if not _mini_bot_route_allowed(cid,msg):return
         rules=system_routes()
@@ -3245,10 +3226,10 @@ def handle_edited_message(msg):
     rules=chat_rules(cid)
     if rules is None or not rules.registered(cid):return
     local_allowed=(effective_finance_mode(cid,rules)!='off' and
-                   (can_manage(cid,uid,kind) or (kind in ('group','supergroup') and ALLOW_GROUP_FINANCE)))
+                   mini_group_finance_allowed(cid,uid,kind))
     # Editing an existing record is allowed even when new finance input is off,
     # provided this actor has the same finance-management permission.
-    if existing and (can_manage(cid,uid,kind) or (kind in ('group','supergroup') and ALLOW_GROUP_FINANCE)):local_allowed=True
+    if existing and mini_group_finance_allowed(cid,uid,kind):local_allowed=True
     if not txs and not existing:
         routes=system_routes()
         if not routes._path(cid).is_file() or not any(r['finance_enabled'] for r in routes.deliveries(cid,mid)):return
@@ -3438,8 +3419,14 @@ def handle_account_membership(event):
     controlling=chat_owner(int(cid))
     if not controlling:return False
     target=(event.get('new_chat_member') or {}).get('user') or {}
-    if int(target.get('id') or 0)!=controlling:return False
+    target_id=int(target.get('id') or 0)
     status=(event.get('new_chat_member') or {}).get('status')
+    if target_id!=controlling:
+        if status in ('left','kicked') or (status=='restricted' and not (event.get('new_chat_member') or {}).get('is_member')):
+            from tenant_auth import group_role,set_group_role
+            if group_role(tenant_directory(),cid,target_id):
+                set_group_role(tenant_rules(controlling),cid,target_id,'');MEGA.mark_dirty();return True
+        return False
     rules=tenant_rules(controlling)
     if status not in ('creator','administrator'):
         if rules.suspend(cid,'owner_not_admin'):
@@ -3477,6 +3464,7 @@ def _handle_update_context(update):
 def mini_send_edit(cid,uid,rec):
     """Open the original UID/revision draft in the user's private Telegram chat."""
     if not mini_app.allowed(__import__(__name__),uid,cid):raise PermissionError('Нет доступа к записи')
+    mini_app.authorize_action(mini_app.access_role(__import__(__name__),uid,cid),'telegram_edit',{})
     draft=ui.record_edit_draft(rec,target_chat_id=cid if cid<0 else None)
     # The state is per user, expires, and is tied to one specific record.
     STORE.set_state(uid,uid,'mini_record_change',catid=int(cid),record_uid=rec['uid'],
@@ -3505,6 +3493,7 @@ def _mini_consume_edit(uid,txt,mid):
         if body is None:raise ValueError('Сохраните строку UID и текст записи')
         target=int(state['category_id'])
         if not mini_app.allowed(__import__(__name__),uid,target):raise ValueError('Нет доступа к записи')
+        mini_app.authorize_action(mini_app.access_role(__import__(__name__),uid,target),'telegram_edit',{})
         if mini_app.restore_scope_busy(__import__(__name__),target):raise RuntimeError('Finance restore in progress; retry update')
         if not (rules:=chat_rules(target)) or effective_finance_mode(target,rules)=='off':raise ValueError('Финансы этого чата выключены')
         token=BUSINESS_SCOPE.set((STORE,target,STORE.finance_id(target)))
@@ -3517,8 +3506,18 @@ def _mini_consume_edit(uid,txt,mid):
         finally:BUSINESS_SCOPE.reset(token)
         STORE.clear_state(uid,uid)
         notice='✅ Запись изменена. Обновите Mini App.'
-    except (ValueError,KeyError,TypeError) as exc:notice='⚠️ '+str(exc)[:200]
+    except (ValueError,PermissionError,KeyError,TypeError) as exc:notice='⚠️ '+str(exc)[:200]
     deferred_call('sendMessage',{'chat_id':uid,'text':notice})
+
+
+def mini_group_finance_allowed(cid,uid,kind):
+    if kind=='private':return can_manage(cid,uid,kind)
+    if kind not in ('group','supergroup'):return False
+    if can_manage(cid,uid,kind):return True
+    from tenant_auth import group_role
+    role=group_role(tenant_directory(),cid,uid)
+    if role=='viewer':return False
+    return role in ('admin','accountant','operator') or ALLOW_GROUP_FINANCE
 
 
 def _mini_telegram_input(msg):
@@ -3581,10 +3580,13 @@ def _mini_telegram_input(msg):
     # posts are limited to explicit forwarding routes, as in the original bot.
     rules=chat_rules(cid) if human and kind!='channel' else None
     allowed=bool(rules and _user_can_process(cid,uid,kind) and rules.registered(cid)
-                 and (can_manage(cid,uid,kind) or (kind in ('group','supergroup') and ALLOW_GROUP_FINANCE)))
+                 and mini_group_finance_allowed(cid,uid,kind))
     mode=effective_finance_mode(cid,rules) if allowed else 'off'
     routes=unified_routes(cid) if OWNER_ID else []
     if routes and not _mini_bot_route_allowed(cid,msg):routes=[]
+    if human and kind in ('group','supergroup'):
+        from tenant_auth import group_role
+        if group_role(tenant_directory(),cid,uid)=='viewer':routes=[r for r in routes if not r.get('finance_enabled')]
     txs=parse_message_finance(cid,raw) if allowed and mode!='off' else ()
     day=finance_day(msg);inserted=0
     if txs:
@@ -3605,7 +3607,9 @@ def _mini_telegram_input(msg):
         # A concise receipt, not a second UI or a keyboard; keep source intact.
         t=txs[0];n=abs(t.amount_minor);amount=f'{n//100:,}'.replace(',',' ')+(f'.{n%100:02d}' if n%100 else '')
         sign='+' if t.amount_minor>0 else '−' if t.amount_minor<0 else ''
-        deferred_call('sendMessage',{'chat_id':cid,'text':f'✓ Записано: {sign}{amount} {t.currency}'})
+        text=f'✓ Записано: {sign}{amount} {t.currency}'
+        if mode=='visible' and t.note:text+=' · '+t.note[:180]
+        deferred_call('sendMessage',{'chat_id':cid,'text':text})
 
 
 def _handle_update(update):
@@ -3670,7 +3674,7 @@ def _boot_diagnostic(update):
         text=render_memory.view(MEGA.transport,cache_counts={"Панели чатов":len(PANEL_UI.states),"Контексты владельцев":len(_TENANT_CONTEXTS),"Сессии Google":len(google_auto.SESSIONS)+len(google_auto.ALL_SESSIONS)+len(google_technical.SESSIONS),"Кэш папок MEGA":len(MEGA.browser_cache)})
     else:
         client=MEGA._rc.status() if MEGA._rc and MEGA.transport=='megacmd' else {}
-        text=(f'⏳ <b>Переправа 2.7.86 — восстановление</b>\nТранспорт: {escape(MEGA.transport)}\n'
+        text=(f'⏳ <b>Переправа 2.7.87 — восстановление</b>\nТранспорт: {escape(MEGA.transport)}\n'
               f'Состояние: {escape(str(status["state"]))}\nЭтап MEGAcmd: {escape(str(client.get("stage","—")))}\n'
               f'Время этапа: {client.get("stage_elapsed_s",0)} с\nПопыток входа: {client.get("login_attempts",0)}\n'
               f'Причина: {escape(str(status["reason"] or "—"))}\nФинансовые изменения пока не принимаются.\n'
@@ -3690,7 +3694,7 @@ class Handler(BaseHTTPRequestHandler):
     def _health(self,with_body):
         if self.path not in {'/health','/','/keepalive'}:
             self.send_error(404);return
-        body=json.dumps({'ok':True,'service':'pereprava-finance','version':'2.7.86','edition':BUILD_NAME,
+        body=json.dumps({'ok':True,'service':'pereprava-finance','version':'2.7.87','edition':BUILD_NAME,
                          'callback_performance':fast_engine.callback_stats(),'google_performance':google_menu.gs.latency_stats(),'restore_ready':BOOT_READY.is_set(),'mega_ready':bool(MEGA.enabled and BOOT_RECOVERY_STATUS['state']=='ready' and MEGA._worker and MEGA._worker.is_alive()),'mega_last_confirmed':int(max(MEGA.last_critical_ok,MEGA.last_full_uploaded)),'mega_last_error':bool(MEGA.last_snapshot_error or MEGA.setup_problem),'recovery_state':BOOT_RECOVERY_STATUS['state'],
                          'recovery_attempt':BOOT_RECOVERY_STATUS['attempt'],'recovery_reason':BOOT_RECOVERY_STATUS['reason'],
                          'recovery_retry_seconds':BOOT_RECOVERY_STATUS['retry_seconds'],
@@ -3758,7 +3762,7 @@ def notify_owner_ready_once():
     now=datetime.now(TZ).strftime('%Y-%m-%d %H:%M:%S %Z')
     commit=escape((os.getenv('RENDER_GIT_COMMIT') or '').strip()[:12] or '—')
     notice=(f'✅ <b>Бот запущен</b>\n'
-            f'🤖 {BUILD_NAME} · Переправа Финансы 2.7.86\n'
+            f'🤖 {BUILD_NAME} · Переправа Финансы 2.7.87\n'
             f'🧩 Интерфейс: {EDITION_DESCRIPTION}\n'
             f'🌐 Webhook: зарегистрирован\n'
             f'🕒 Старт: {now}\n'

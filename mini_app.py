@@ -53,11 +53,85 @@ def authenticate(raw,token,now=None):
     except (ValueError,KeyError,TypeError,OverflowError,AttributeError):raise PermissionError('Сеанс Telegram недействителен или истёк. Откройте приложение заново.') from None
 
 
+def base_manager(bot,uid,cid):
+    return cid==uid or (cid<0 and bot.can_manage(cid,uid,'group'))
+
+
+def access_role(bot,uid,cid):
+    if base_manager(bot,uid,cid):return 'owner'
+    if cid>=0 or not hasattr(bot,'tenant_directory'):return None
+    from tenant_auth import group_role
+    rules=bot.chat_rules(cid)
+    if not rules or not rules.registered(cid):return None
+    return group_role(bot.tenant_directory(),cid,uid)
+
+
 def allowed(bot,uid,cid):
-    # Never expose the service owner's forwarding catalogue as finance access.
-    if not bot.tenant_rules(uid).account_started():return False
-    if cid==uid:return True
-    return cid<0 and bot.can_manage(cid,uid,'group')
+    return bot.tenant_rules(uid).account_started() and access_role(bot,uid,cid) is not None
+
+
+READ_ACTIONS=frozenset(('day','month','articles','category_detail','reserve','settings','form_begin','mini_view_set'))
+OP_ACTIONS=frozenset(('create','parse_text'))
+ACCOUNT_ACTIONS=frozenset(('edit','delete_preview','delete','assign','category_save','category_delete','reserve_enabled','reserve_save','reserve_delete','telegram_edit'))
+ADMIN_ACTIONS=frozenset(('finance_mode','telegram_currency','timer','currency_mode','role_list','role_set','currency_add','currency_remove'))
+
+def authorize_action(role,action,p):
+    if role=='owner':return
+    permitted=READ_ACTIONS
+    if role in ('operator','accountant','admin'):permitted=permitted|OP_ACTIONS
+    if role in ('accountant','admin'):permitted=permitted|ACCOUNT_ACTIONS
+    if role=='admin':permitted=permitted|ADMIN_ACTIONS
+    if not role or action not in permitted or (role=='operator' and action=='parse_text' and 'uid' in p):raise PermissionError('Недостаточно прав для этого действия.')
+
+
+VIEW_DEFAULT={'layout':'cards','bold':True,'summary':'top','order':'newest','categories':True,'balance_only':False}
+VIEW_OPTIONS={'layout':('cards','compact','table'),'bold':(True,False),'summary':('top','bottom'),'order':('newest','oldest'),'categories':(True,False),'balance_only':(True,False)}
+
+def view_settings(bot,uid,cid):
+    rules=bot.tenant_rules(uid)
+    if not hasattr(rules,'get_setting'):return dict(VIEW_DEFAULT)
+    try:value=json.loads(rules.get_setting(uid,'mini_view:'+str(cid),'{}'))
+    except (ValueError,TypeError):value={}
+    if not isinstance(value,dict):value={}
+    return {k:value[k] if k in value and type(value[k]) is type(v) and value[k] in VIEW_OPTIONS[k] else v for k,v in VIEW_DEFAULT.items()}
+
+def save_view_settings(bot,uid,cid,p):
+    key=p.get('key');value=p.get('value')
+    if key not in VIEW_DEFAULT or type(value) is not type(VIEW_DEFAULT[key]) or value not in VIEW_OPTIONS[key]:raise ValueError('Некорректная настройка приложения.')
+    rules=bot.tenant_rules(uid);name='mini_view:'+str(cid)
+    with rules.connection(uid) as db:
+        db.execute('BEGIN IMMEDIATE')
+        row=db.execute('SELECT value FROM settings WHERE key=?',(name,)).fetchone()
+        try:current=json.loads(row[0]) if row else {}
+        except (ValueError,TypeError):current={}
+        if not isinstance(current,dict):current={}
+        current[key]=value
+        db.execute('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(name,json.dumps(current,separators=(',',':'))))
+    bot.MEGA.mark_dirty()
+    return {'notice':'Настройка Mini App сохранена.','appearance':view_settings(bot,uid,cid)}
+
+
+def role_api(bot,uid,cid,p,role):
+    from tenant_auth import GROUP_ROLES,group_roles,set_group_role
+    if cid>=0 or role not in ('owner','admin'):raise PermissionError('Только управляющий группы.')
+    directory=bot.tenant_directory();rules=bot.chat_rules(cid)
+    if not rules or not rules.registered(cid):raise PermissionError('Группа не подключена.')
+    owner=directory.owner(cid)
+    if p['action']=='role_list':return {'owner':str(owner),'members':[{'id':str(k),'role':v} for k,v in sorted(group_roles(directory,cid).items())],'can_grant_admin':role=='owner'}
+    target=p.get('user_id');new=p.get('role');expected=p.get('expected','')
+    if not isinstance(target,str) or not re.fullmatch('[1-9][0-9]{0,15}',target) or int(target)>=2**52 or new not in GROUP_ROLES|{''} or expected not in GROUP_ROLES|{''}:raise ValueError('Неверный Telegram ID или роль.')
+    target=int(target)
+    if target in (uid,owner) or bot.can_manage(cid,target,'group'):raise PermissionError('Нельзя изменять собственные права или права владельца.')
+    old=group_roles(directory,cid).get(target,'')
+    if old!=expected:raise ValueError('Права изменились. Обновите список.')
+    if role!='owner' and ('admin' in (old,new)):raise PermissionError('Администраторов назначает владелец группы.')
+    if new:
+        m=bot.TG.call('getChatMember',{'chat_id':cid,'user_id':target},timeout=8)
+        if not isinstance(m,dict) or (m.get('user') or {}).get('is_bot') or not (m.get('status') in ('creator','administrator','member') or (m.get('status')=='restricted' and m.get('is_member'))):raise ValueError('Пользователь должен состоять в группе.')
+    # Recheck after the remote call; permission changes take effect on next request.
+    if access_role(bot,uid,cid)!=role or group_roles(directory,cid).get(target,'')!=old:raise PermissionError('Права изменились. Обновите список.')
+    set_group_role(rules,cid,target,new,expected=old,actor=uid if role=='admin' else None);bot.MEGA.mark_dirty()
+    return {'notice':'Доступ сохранён.' if new else 'Доступ отозван.'}
 
 
 def is_owner(bot,uid):
@@ -96,17 +170,38 @@ def _data(bot,uid,payload):
     if not rules.account_started() and rules.remember(uid,str(uid),'private'):bot.MEGA.mark_dirty()
     if not allowed(bot,uid,uid):raise PermissionError('Нет доступа к аккаунту.')
     if action=='chats':
-        chats=[{'id':str(uid),'title':'Личный чат'}]
+        chats=[{'id':str(uid),'title':'Личный чат','role':'owner'}]
         for item in {int(x['chat_id']):x for account in (bot.system_owner_ids() if is_owner(bot,uid) and hasattr(bot,'system_owner_ids') else {uid}) for x in bot.tenant_rules(account).known_chats()}.values():
             cid=int(item['chat_id'])
             if item['chat_type'] in ('group','supergroup') and allowed(bot,uid,cid):
-                chats.append({'id':str(cid),'title':str(item['title'])[:160]})
+                chats.append({'id':str(cid),'title':str(item['title'])[:160],'role':access_role(bot,uid,cid)})
+        if hasattr(bot,'tenant_directory'):
+            seen={x['id'] for x in chats}
+            from tenant_auth import group_role
+            for path in Path(bot.STORE.root).glob('chat_-*/forwarding.sqlite3'):
+                try:gid=int(path.parent.name[5:])
+                except ValueError:continue
+                if str(gid) in seen or not group_role(bot.tenant_directory(),gid,uid):continue
+                role=access_role(bot,uid,gid)
+                if not role:continue
+                rules=bot.chat_rules(gid)
+                title=next((x['title'] for x in rules.known_chats() if int(x['chat_id'])==gid),str(gid))
+                chats.append({'id':str(gid),'title':str(title)[:160],'role':role})
         return {'chats':chats,'today':bot.today(),'owner_scope':{'available':is_owner(bot,uid) and uid!=bot.OWNER_ID,'shared':scope_id(bot,uid)!=uid,'id':str(scope_id(bot,uid))}}
     cid=int(payload.get('chat',uid))
     if not allowed(bot,uid,cid):raise PermissionError('Нет доступа к этому чату.')
     if restore_scope_busy(bot,cid):raise RuntimeError('Восстановление базы. Повторите позже.')
+    role=access_role(bot,uid,cid);authorize_action(role,action,payload)
     if payload.get('business_scope') is not None and str(payload['business_scope'])!=str(scope_id(bot,cid)):
         raise ValueError('Контур изменился. Откройте приложение заново.')
+    if action in ('role_list','role_set'):return role_api(bot,uid,cid,payload,role)
+    if action=='mini_view_set':return save_view_settings(bot,uid,cid,payload)
+    if action=='group_attach':
+        if cid!=uid:raise PermissionError('Откройте личный чат.')
+        group=payload.get('group_id')
+        if not isinstance(group,str) or not re.fullmatch(r'-[0-9]{5,19}',group):raise ValueError('Введите ID группы.')
+        if not bot._user_attach_group_from_private(uid,group):raise ValueError('Не удалось подключить группу. Проверьте ID и права администратора.')
+        return {'notice':'Группа подключена.','reload':True}
     if action=='diagnostics':
         if cid!=uid or not is_owner(bot,uid):raise PermissionError('Только владелец.')
         import mini_diag
@@ -135,15 +230,16 @@ def _data(bot,uid,payload):
     if not currency:
         saved=bot.STORE.panel(cid).get('currency')
         if saved in bot.STORE.currencies(cid):currency=saved
-    currency,codes,summary,count,rows,more=bot.STORE.mini_day(cid,day,currency,page=page)
-    return {'chat':str(cid),'day':day,'currency':currency,'currencies':codes,'page':page,'more':more,
+    appearance=view_settings(bot,uid,cid)
+    currency,codes,summary,count,rows,more=bot.STORE.mini_day(cid,day,currency,page=page,ascending=appearance['order']=='oldest')
+    return {'chat':str(cid),'role':role,'appearance':appearance,'day':day,'currency':currency,'currencies':codes,'page':page,'more':more,
             'summary':{k:str(v) for k,v in summary.items()},'count':count,
             'rows':[{'uid':r['uid'],'revision':r['revision'],'amount':str(r['amount_minor']),
                      'note':r['note'],'category':r['category_name'] or ('Без статьи' if r['amount_minor']<0 else ''),
                      'number':r['month_number']} for r in rows]}
 
 
-FULL_ACTIONS=frozenset('menu_open menu_read menu_click menu_input menu_leave forward_owner_set native_picker finance_mode export open_module google google_mode google_report google_period google_repair google_display google_check google_connect_begin google_connect_finish google_disconnect forward forward_set telegram_currency memory settings timer preference mode interface display_setting currency_mode month articles reserve parse_text telegram_edit create edit delete_preview delete assign category_save category_detail reserve_enabled reserve_save reserve_delete form_begin reminder_list reminder_save reminder_state restore_apply restore_cancel restore_prepare restore_direct legacy_restore_apply legacy_restore_cancel'.split())
+FULL_ACTIONS=frozenset('menu_open menu_read menu_click menu_input menu_leave forward_owner_set native_picker finance_mode export open_module google google_mode google_report google_period google_repair google_display google_check google_connect_begin google_connect_finish google_disconnect forward forward_set telegram_currency memory settings timer preference mode interface display_setting currency_mode month articles reserve parse_text telegram_edit create edit delete_preview delete assign category_save category_delete category_detail currency_add currency_remove reserve_enabled reserve_save reserve_delete form_begin reminder_list reminder_save reminder_state restore_apply restore_cancel restore_prepare restore_direct legacy_restore_apply legacy_restore_cancel'.split())
 
 def _integer(value,lo,hi):
     if type(value) is not int or not lo<=value<=hi:raise ValueError('Неверное число')
@@ -355,13 +451,13 @@ def _restore_root(bot):
 
 
 def restore_access(bot,uid,cid):
-    return allowed(bot,uid,cid) or (is_owner(bot,uid) and hasattr(bot,'system_owner_ids') and cid in bot.system_owner_ids())
+    return (allowed(bot,uid,cid) and base_manager(bot,uid,cid)) or (is_owner(bot,uid) and hasattr(bot,'system_owner_ids') and cid in bot.system_owner_ids())
 
 
 def directive_owner(bot,uid,cid):
     # A configured system owner may restore the whole system from any
     # authorized working chat. Ordinary tenants/group admins cannot.
-    return type(uid) is int and uid>0 and bool(bot.OWNER_ID) and is_owner(bot,uid) and (cid==uid or allowed(bot,uid,cid))
+    return type(uid) is int and uid>0 and bool(bot.OWNER_ID) and is_owner(bot,uid) and (cid==uid or (allowed(bot,uid,cid) and base_manager(bot,uid,cid)))
 
 
 def restore_preview(bot,uid,cid,token,source):
@@ -648,13 +744,13 @@ def directive_restore(bot,uid,cid,stage,digest,token):
                 # original archived tenant ID (never remapped to the importer).
                 keep={}
                 if module=='forwarding':
-                    keep=dict(db.execute("SELECT key,value FROM settings WHERE key IN ('additional_owner_id','unified_owner_id','tenant_owner_id','google_spreadsheet_id') OR key LIKE 'unified_actor:%'"))
+                    keep=dict(db.execute("SELECT key,value FROM settings WHERE key IN ('additional_owner_id','unified_owner_id','tenant_owner_id','google_spreadsheet_id') OR key LIKE 'unified_actor:%' OR key GLOB 'mini_role:*' OR key GLOB 'mini_view:*'"))
                 for t in reversed(order):db.execute('DELETE FROM '+_ident(t))
                 for t in order:
                     names=columns[t];n=len(list(db.execute('PRAGMA table_info('+_ident(t)+')')))
                     sql='SELECT '+names+' FROM '+_ident(t)
                     if module=='forwarding' and t=='settings':
-                        sql+=" WHERE key NOT IN ('additional_owner_id','unified_owner_id','google_spreadsheet_id') AND key NOT LIKE 'unified_actor:%'"
+                        sql+=" WHERE key NOT IN ('additional_owner_id','unified_owner_id','google_spreadsheet_id') AND key NOT LIKE 'unified_actor:%' AND key NOT GLOB 'mini_role:*' AND key NOT GLOB 'mini_view:*'"
                     db.executemany('INSERT INTO '+_ident(t)+'('+names+') VALUES('+','.join('?' for _ in range(n))+')',src.execute(sql))
                 if keep:db.executemany('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',keep.items())
                 if module=='finance':rebuild_finance(db)
@@ -818,7 +914,7 @@ def fw_screens():
 def _menu_render(bot,uid,cid,capture):
     panel=bot.STORE.panel(cid);screen=panel.get('view_screen') or 'day'
     _menu_access(bot,uid,cid,screen)
-    if screen in ('interface','interface_module'):return {'native':'settings'}
+    if screen in ('interface','interface_module','keyboard','keyboard_module','operation_style','operation_display','op_style','keyboard_home','keyboard_settings','interface_finance','interface_forward','interface_reminder'):return {'native':'settings'}
     if screen in MENU_RESTRICTED:
         # Do not reuse a pending confirmation made in another Telegram client.
         return {'native':{'restore':'restore','reminder':'reminder','forward_confirm':'forward','forward_owner':'forward','reserve_delete_confirm':'reserve','confirm':'articles'}.get(screen,'day'), 'notice':'Для этого действия используется защищённая веб-форма.'}
@@ -829,6 +925,7 @@ def _menu_render(bot,uid,cid,capture):
     state=bot.STORE.state(cid,uid) or {};deadline=bot.STORE.state_deadline(cid,uid)
     if screen in ('confirm','forward_confirm') and state.get('action')!='web_menu_confirm':
         return {'native':'articles' if screen=='confirm' else 'forward','notice':'Начните подтверждение заново.'}
+    import ui
     rows=(capture.get('markup') or {}).get('keyboard',[])
     counts=Counter(b.get('text') for row in rows for b in row)
     buttons=[]
@@ -836,7 +933,7 @@ def _menu_render(bot,uid,cid,capture):
         result=[]
         for b in row:
             label=b.get('text','')
-            if not label or counts[label]!=1 or label in MENU_BLOCK or 'Интерфейс' in label or 'Клавиатур' in label:continue
+            if not label or counts[label]!=1 or label in MENU_BLOCK or label in ui.OP_STYLE_CONTROLS or label in ui.INTERFACE_CONTROLS or label in ui.KEYBOARD_CONTROLS or any(w in label.lower() for w in ('интерфейс','клавиатур','нижняя','оформление telegram','стиль операций','отображение операций','одно окно','новое окно','полное окно','без окна')):continue
             if set(b)=={'text'}:result.append({'label':label})
             elif 'request_chat' in b and cid==uid:
                 request_id=b['request_chat'].get('request_id')
@@ -965,8 +1062,8 @@ def full_data(bot,uid,p,cid):
         return {'notice':'Валюта ввода Telegram сохранена.'}
     if action=='settings':
         panel=s.panel(cid);values=(TIMEOUT_CONTEXT.get() or (cid,s.timers(cid)))[1]
-        return {'timers':[{'key':k,'label':v[0],'value':values[k],'min':v[2],'max':v[3]} for k,v in TIMER_SPECS.items()],
-                'prefs':{k:bool(panel.get(k)) for k in ('spiritual_words','show_ars','operations_one_window','running_inline_balance','running_single_line')},'display':{k:panel.get(k) for k in ('operation_style','operation_single_line','operation_line_width','operation_bold','operation_ascending','summary_after')},'interface':{'window':panel.get('window_mode'),'keyboard':panel.get('keyboard_mode'),'inline_days':bool(panel.get('inline_days'))},'mode':'mini','finance_mode':(bot.effective_finance_mode(cid) if hasattr(bot,'effective_finance_mode') else bot.chat_rules(cid).finance_mode(cid) if hasattr(bot,'chat_rules') and bot.chat_rules(cid) else 'visible'),'owner':is_owner(bot,uid),'private':cid==uid}
+        return {'timers':[{'key':k,'label':v[0],'value':values[k],'min':v[2],'max':v[3]} for k,v in TIMER_SPECS.items() if k not in ('ack','render')],
+                'prefs':{k:bool(panel.get(k)) for k in ('spiritual_words','show_ars','operations_one_window','running_inline_balance','running_single_line')},'display':{k:panel.get(k) for k in ('operation_style','operation_single_line','operation_line_width','operation_bold','operation_ascending','summary_after')},'role':access_role(bot,uid,cid),'appearance':view_settings(bot,uid,cid),'telegram_currency':panel.get('currency') or 'ARS','mode':'mini','finance_mode':(bot.effective_finance_mode(cid) if hasattr(bot,'effective_finance_mode') else bot.chat_rules(cid).finance_mode(cid) if hasattr(bot,'chat_rules') and bot.chat_rules(cid) else 'visible'),'owner':is_owner(bot,uid),'private':cid==uid,'user_id':str(uid)}
     if action=='finance_mode':
         mode=p.get('mode')
         if mode not in ('visible','compact','silent','off'):raise ValueError('Неверный режим финансов.')
@@ -975,21 +1072,23 @@ def full_data(bot,uid,p,cid):
         rules.set_setting(scope_id(bot,cid),'finance_mode',mode);bot.system_routes().mode_cache.pop(scope_id(bot,cid),None);bot.MEGA.mark_dirty()
         return {'notice':'Режим финансов сохранён.'}
     if action=='timer':
+        if p.get('key') in ('ack','render'):raise ValueError('Таймер старого Telegram-интерфейса больше не используется.')
         s.set_timer(cid,p['key'],p['seconds']);bot.MEGA.mark_dirty();return {'notice':'Таймер сохранён.'}
     if action=='preference':
         if type(p.get('enabled')) is not bool:raise ValueError('Некорректная настройка')
         s.set_operation_display(cid,p['key'],int(p['enabled']));bot.MEGA.mark_dirty();return {'notice':'Настройка сохранена.'}
     if action=='display_setting':
-        import ui
-        key=p.get('key');value=p.get('value')
-        options={'operation_style':tuple(ui.OP_STYLE_NAMES),'operation_line_width':ui.OP_LINE_WIDTHS,'operation_bold':(-1,0,1),'operation_single_line':(0,1),'operation_ascending':(0,1),'summary_after':(0,1)}
-        if type(value) is not int or value not in options.get(key,()):raise ValueError('Неизвестная настройка отображения')
-        s.update_panel(cid,**{key:value});bot.MEGA.mark_dirty();return {'notice':'Оформление Telegram сохранено.'}
+        raise ValueError('Оформление настраивается в Mini App, а не в Telegram.')
     if action in ('interface','mode'):
         raise ValueError('Доступен только Mini App.')
     currency=s.validate_currency(p.get('currency','ARS'))
     if currency not in (s.currencies(cid) or ['ARS']):raise ValueError('Выберите существующую валюту')
     day=_day(p.get('day') or bot.today());page=_integer(p.get('page',0),0,10000)
+    if action=='currency_add':
+        new=s.validate_currency(p.get('new_currency',''));s.ensure_currency(cid,new);bot.MEGA.mark_dirty();return {'notice':'Валюта добавлена.'}
+    if action=='currency_remove':
+        if not s.remove_unused_currency(cid,currency):raise ValueError('Валюта используется или не может быть удалена.')
+        bot.MEGA.mark_dirty();return {'notice':'Валюта удалена.'}
     if action=='currency_mode':
         s.set_currency_view_mode(cid,currency,p.get('mode'));bot.MEGA.mark_dirty();return {'notice':'Режим валюты сохранён.'}
     if action=='month':
@@ -1046,6 +1145,9 @@ def full_data(bot,uid,p,cid):
         name=p.get('name');words=p.get('keywords','')
         if not isinstance(name,str) or not isinstance(words,str) or len(words)>2000:raise ValueError('Неверные данные статьи')
         s.save_category_details(cid,currency,name,words,cat);bot.MEGA.mark_dirty()
+    elif action=='category_delete':
+        if not s.delete_category(cid,_integer(p.get('category'),1,2**31-1),currency):raise ValueError('Статья не найдена.')
+        bot.MEGA.mark_dirty();return {'notice':'Статья удалена. Операции сохранены.'}
     elif action=='category_detail':
         cat=s.category(cid,_integer(p.get('category'),0,2**31-1),currency)
         if not cat:raise ValueError('Статья не найдена')
@@ -1089,7 +1191,7 @@ async def dispatch(bot,request,heavy=None):
         if request.path=='/mini/upload':
             import shutil, uuid
             cid=int(request.headers.get('X-Chat-Id','0'))
-            if not allowed(bot,uid,cid):raise PermissionError('Нет доступа к чату.')
+            if not restore_access(bot,uid,cid):raise PermissionError('Нет прав восстановления.')
             if restore_scope_busy(bot,cid):raise RuntimeError('Восстановление уже выполняется')
             from urllib.parse import unquote
             import restore
