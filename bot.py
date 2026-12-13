@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Переправа Финансы 2.7.87 — independent Mini App edition."""
+"""Переправа Финансы 2.7.88 — independent Mini App edition."""
 import asyncio
 import csv
 import hashlib
@@ -29,6 +29,7 @@ from finance_business import parse_financial_message
 from storage import Storage,SQL_TRACE,BUSINESS_SCOPE
 from panel_ui import PanelUI,append_phrase
 import fast_engine
+import mini_group
 import mini_app
 
 PANEL_UI=PanelUI()
@@ -2816,6 +2817,7 @@ def _register_group_verified(cid,uid,chat,notify=False,
         directory.claim(cid,existing if existing is not None else uid,rules)
         rules.remember(cid,chat.get('title') or str(cid),chat.get('type'))
         mega.mark_dirty()
+        if telegram is TG and directory is tenant_directory():mini_group.publish(__import__(__name__),cid)
         return True
     except ValueError:
         if notify:safe_call('sendMessage',{'chat_id':cid,
@@ -2853,6 +2855,7 @@ def _user_attach_group_from_private(uid, group_id):
         rules.remember(gid,chat.get('title') or str(gid),chat['type'])
         remember_for_system_owner(gid,chat)
         MEGA.mark_dirty()
+        mini_group.publish(__import__(__name__),gid)
         render(uid,force_keyboard=True,notice='✅ Группа подключена. Её финансы доступны вам; пересылку настраивает владелец бота.')
         return True
     except (TypeError,ValueError,TelegramError) as exc:
@@ -3395,6 +3398,7 @@ def handle_bot_membership(event):
         tenant_directory().claim(cid,uid,tenant_rules(uid))
         if tenant_rules(uid).remember(cid,chat.get('title') or str(cid),chat['type']):
             MEGA.mark_dirty()
+        mini_group.publish(__import__(__name__),cid)
         return True
     if not controlling and uid:
         _background_group_claim(cid,uid,chat)
@@ -3404,6 +3408,7 @@ def handle_bot_membership(event):
         _background_group_claim(cid,controlling,chat,force=True)
     if rules.observe(cid,chat.get('title') or str(cid),chat['type'],source='membership'):
         MEGA.mark_dirty()
+    if controlling and rules.registered(cid):mini_group.publish(__import__(__name__),cid)
     return True
 
 def handle_account_membership(event):
@@ -3513,6 +3518,7 @@ def _mini_consume_edit(uid,txt,mid):
 def mini_group_finance_allowed(cid,uid,kind):
     if kind=='private':return can_manage(cid,uid,kind)
     if kind not in ('group','supergroup'):return False
+    if not mini_group.flag(__import__(__name__),cid,'telegram_input'):return False
     if can_manage(cid,uid,kind):return True
     from tenant_auth import group_role
     role=group_role(tenant_directory(),cid,uid)
@@ -3543,6 +3549,12 @@ def _mini_telegram_input(msg):
         rules=tenant_rules(uid)
         if not rules.account_started() and rules.remember(uid,sender.get('first_name') or str(uid),'private'):MEGA.mark_dirty()
     if human and kind!='channel':remember_for_system_owner(cid,chat,sender)
+    if kind in ('group','supergroup') and msg.get('new_chat_title'):
+        rules=chat_rules(cid)
+        if rules and rules.registered(cid):
+            if rules.remember(cid,str(msg['new_chat_title']),kind):MEGA.mark_dirty()
+            mini_group.publish(__import__(__name__),cid)
+        return
     # The owner may send the same archive as to the ordinary bot, or reply /restore.
     # Only the private system owner sees multi-chat previews; nothing is imported automatically.
     if human and kind=='private' and system_private(cid,uid):
@@ -3565,9 +3577,22 @@ def _mini_telegram_input(msg):
     if human and not relayed and raw.startswith('/'):
         if kind=='private' and cmd in ('/start','/app','/help'):
             return mini_app.launch(__import__(__name__),cid,uid)
-        if kind in ('group','supergroup') and cmd in ('/start','/register'):
-            if _register_group_from_command(cid,uid,chat):
-                safe_call('sendMessage',{'chat_id':cid,'text':'Группа подключена. Откройте Mini App в личном чате.'})
+        if kind in ('group','supergroup') and cmd in ('/start','/register','/app','/help','/balance'):
+            addressed=raw.split(None,1)[0].partition('@')[2]
+            if addressed and addressed.lower()!=_bot_username().lower():return
+            if cmd in ('/start','/register'):
+                if _register_group_from_command(cid,uid,chat) and not mini_group.flag(__import__(__name__),cid,'publish'):
+                    safe_call('sendMessage',{'chat_id':cid,'text':'Группа подключена. /app — открыть приложение.'})
+            elif cmd=='/app':
+                if not mini_app.access_role(__import__(__name__),uid,cid):
+                    safe_call('sendMessage',{'chat_id':cid,'text':'Для доступа обратитесь к администратору группы. Подключение: /register.'})
+                elif not mini_group.publish(__import__(__name__),cid,manual=True):
+                    safe_call('sendMessage',{'chat_id':cid,'text':'Не удалось опубликовать кнопку. Проверьте настройки Mini App и права бота.'})
+            elif cmd=='/balance':
+                try:ok=mini_group.balance(__import__(__name__),cid,uid)
+                except RuntimeError:ok=False
+                if not ok:safe_call('sendMessage',{'chat_id':cid,'text':'Баланс доступен в приложении. /app'})
+            else:safe_call('sendMessage',{'chat_id':cid,'text':'/app — приложение группы; /register — подключение администратором; /balance — баланс (если разрешён). Суммы можно отправлять прямо в чат.'})
         return
     if _edit_body_header_present(raw) or re.search(r'(?m)^✏️UID:',raw):
         # A forwarded/copy draft is not an instruction or a finance input.
@@ -3603,7 +3628,7 @@ def _mini_telegram_input(msg):
         route_txs=txs or (parse_message_finance(cid,raw) if allowed else parse_financial_message(raw,allow_legacy=FINANCE_LEGACY_INPUT))
         engine=chat_engine(cid)
         if engine:engine.schedule(msg,route_txs,day,routes=routes)
-    if inserted and mode in ('visible','compact') and kind=='private':
+    if inserted and mode in ('visible','compact') and (kind=='private' or (kind in ('group','supergroup') and mini_group.flag(__import__(__name__),cid,'receipt'))):
         # A concise receipt, not a second UI or a keyboard; keep source intact.
         t=txs[0];n=abs(t.amount_minor);amount=f'{n//100:,}'.replace(',',' ')+(f'.{n%100:02d}' if n%100 else '')
         sign='+' if t.amount_minor>0 else '−' if t.amount_minor<0 else ''
@@ -3674,7 +3699,7 @@ def _boot_diagnostic(update):
         text=render_memory.view(MEGA.transport,cache_counts={"Панели чатов":len(PANEL_UI.states),"Контексты владельцев":len(_TENANT_CONTEXTS),"Сессии Google":len(google_auto.SESSIONS)+len(google_auto.ALL_SESSIONS)+len(google_technical.SESSIONS),"Кэш папок MEGA":len(MEGA.browser_cache)})
     else:
         client=MEGA._rc.status() if MEGA._rc and MEGA.transport=='megacmd' else {}
-        text=(f'⏳ <b>Переправа 2.7.87 — восстановление</b>\nТранспорт: {escape(MEGA.transport)}\n'
+        text=(f'⏳ <b>Переправа 2.7.88 — восстановление</b>\nТранспорт: {escape(MEGA.transport)}\n'
               f'Состояние: {escape(str(status["state"]))}\nЭтап MEGAcmd: {escape(str(client.get("stage","—")))}\n'
               f'Время этапа: {client.get("stage_elapsed_s",0)} с\nПопыток входа: {client.get("login_attempts",0)}\n'
               f'Причина: {escape(str(status["reason"] or "—"))}\nФинансовые изменения пока не принимаются.\n'
@@ -3694,7 +3719,7 @@ class Handler(BaseHTTPRequestHandler):
     def _health(self,with_body):
         if self.path not in {'/health','/','/keepalive'}:
             self.send_error(404);return
-        body=json.dumps({'ok':True,'service':'pereprava-finance','version':'2.7.87','edition':BUILD_NAME,
+        body=json.dumps({'ok':True,'service':'pereprava-finance','version':'2.7.88','edition':BUILD_NAME,
                          'callback_performance':fast_engine.callback_stats(),'google_performance':google_menu.gs.latency_stats(),'restore_ready':BOOT_READY.is_set(),'mega_ready':bool(MEGA.enabled and BOOT_RECOVERY_STATUS['state']=='ready' and MEGA._worker and MEGA._worker.is_alive()),'mega_last_confirmed':int(max(MEGA.last_critical_ok,MEGA.last_full_uploaded)),'mega_last_error':bool(MEGA.last_snapshot_error or MEGA.setup_problem),'recovery_state':BOOT_RECOVERY_STATUS['state'],
                          'recovery_attempt':BOOT_RECOVERY_STATUS['attempt'],'recovery_reason':BOOT_RECOVERY_STATUS['reason'],
                          'recovery_retry_seconds':BOOT_RECOVERY_STATUS['retry_seconds'],
@@ -3762,7 +3787,7 @@ def notify_owner_ready_once():
     now=datetime.now(TZ).strftime('%Y-%m-%d %H:%M:%S %Z')
     commit=escape((os.getenv('RENDER_GIT_COMMIT') or '').strip()[:12] or '—')
     notice=(f'✅ <b>Бот запущен</b>\n'
-            f'🤖 {BUILD_NAME} · Переправа Финансы 2.7.87\n'
+            f'🤖 {BUILD_NAME} · Переправа Финансы 2.7.88\n'
             f'🧩 Интерфейс: {EDITION_DESCRIPTION}\n'
             f'🌐 Webhook: зарегистрирован\n'
             f'🕒 Старт: {now}\n'

@@ -6,6 +6,7 @@ import os
 import re
 import time
 import secrets
+import mini_group
 from contextvars import ContextVar
 from collections import Counter
 from datetime import date
@@ -34,7 +35,7 @@ def launch(bot,cid,uid):
     return bot.safe_call('sendMessage',{'chat_id':cid,'text':'📱 Переправа · Mini App','reply_markup':{'keyboard':[[{'text':OPEN_LABEL,'web_app':{'url':address}}]],'resize_keyboard':True,'is_persistent':True}})
 
 
-def authenticate(raw,token,now=None):
+def authenticate(raw,token,now=None,*,with_start=False):
     if not token or not isinstance(raw,str) or not 0<len(raw)<=8192:raise PermissionError('Откройте приложение из Telegram.')
     try:
         pairs=parse_qsl(raw,keep_blank_values=True,strict_parsing=True,max_num_fields=32)
@@ -49,7 +50,7 @@ def authenticate(raw,token,now=None):
         if not -30<=age<=3600:raise ValueError()
         user=json.loads(fields['user']);uid=user['id']
         if type(uid) is not int or not 0<uid<2**52 or user.get('is_bot'):raise ValueError()
-        return uid
+        return (uid,fields.get('start_param','')) if with_start else uid
     except (ValueError,KeyError,TypeError,OverflowError,AttributeError):raise PermissionError('Сеанс Telegram недействителен или истёк. Откройте приложение заново.') from None
 
 
@@ -73,7 +74,7 @@ def allowed(bot,uid,cid):
 READ_ACTIONS=frozenset(('day','month','articles','category_detail','reserve','settings','form_begin','mini_view_set'))
 OP_ACTIONS=frozenset(('create','parse_text'))
 ACCOUNT_ACTIONS=frozenset(('edit','delete_preview','delete','assign','category_save','category_delete','reserve_enabled','reserve_save','reserve_delete','telegram_edit'))
-ADMIN_ACTIONS=frozenset(('finance_mode','telegram_currency','timer','currency_mode','role_list','role_set','currency_add','currency_remove'))
+ADMIN_ACTIONS=frozenset(('finance_mode','telegram_currency','timer','currency_mode','role_list','role_set','currency_add','currency_remove','group_entry_get','group_entry_set','group_entry_publish'))
 
 def authorize_action(role,action,p):
     if role=='owner':return
@@ -150,26 +151,27 @@ def restore_scope_busy(bot,cid):
     return any(busy==cid or scope_id(bot,busy)==target for busy in bot.RESTORE_BUSY.copy())
 
 
-def data(bot,uid,payload):
+def data(bot,uid,payload,verified_start=""):
     from storage import BUSINESS_SCOPE
     if not isinstance(payload,dict):raise ValueError('Некорректный запрос')
     cid=int(payload.get('chat',uid))
     token=BUSINESS_SCOPE.set((bot.STORE,cid,scope_id(bot,cid)))
     begun=time.perf_counter();failed=False
-    try:return _data(bot,uid,payload)
+    try:return _data(bot,uid,payload,verified_start)
     except Exception:failed=True;raise
     finally:
         from mini_diag import sample
         sample('api',(time.perf_counter()-begun)*1000,failed);BUSINESS_SCOPE.reset(token)
 
 
-def _data(bot,uid,payload):
+def _data(bot,uid,payload,verified_start=""):
     if not isinstance(payload,dict):raise ValueError('Некорректный запрос')
     action=payload.get('action')
     rules=bot.tenant_rules(uid)
     if not rules.account_started() and rules.remember(uid,str(uid),'private'):bot.MEGA.mark_dirty()
     if not allowed(bot,uid,uid):raise PermissionError('Нет доступа к аккаунту.')
     if action=='chats':
+        target=mini_group.launch_target(bot,uid,verified_start)
         chats=[{'id':str(uid),'title':'Личный чат','role':'owner'}]
         for item in {int(x['chat_id']):x for account in (bot.system_owner_ids() if is_owner(bot,uid) and hasattr(bot,'system_owner_ids') else {uid}) for x in bot.tenant_rules(account).known_chats()}.values():
             cid=int(item['chat_id'])
@@ -187,13 +189,27 @@ def _data(bot,uid,payload):
                 rules=bot.chat_rules(gid)
                 title=next((x['title'] for x in rules.known_chats() if int(x['chat_id'])==gid),str(gid))
                 chats.append({'id':str(gid),'title':str(title)[:160],'role':role})
-        return {'chats':chats,'today':bot.today(),'owner_scope':{'available':is_owner(bot,uid) and uid!=bot.OWNER_ID,'shared':scope_id(bot,uid)!=uid,'id':str(scope_id(bot,uid))}}
+        if target and not any(x['id']==target['chat'] for x in chats):raise PermissionError('Группа недоступна.')
+        return {'chats':chats,'launch':target,'today':bot.today(),'owner_scope':{'available':is_owner(bot,uid) and uid!=bot.OWNER_ID,'shared':scope_id(bot,uid)!=uid,'id':str(scope_id(bot,uid))}}
     cid=int(payload.get('chat',uid))
     if not allowed(bot,uid,cid):raise PermissionError('Нет доступа к этому чату.')
     if restore_scope_busy(bot,cid):raise RuntimeError('Восстановление базы. Повторите позже.')
     role=access_role(bot,uid,cid);authorize_action(role,action,payload)
     if payload.get('business_scope') is not None and str(payload['business_scope'])!=str(scope_id(bot,cid)):
         raise ValueError('Контур изменился. Откройте приложение заново.')
+    if action in ('group_entry_get','group_entry_set','group_entry_publish'):
+        if cid>=0 or role not in ('owner','admin'):raise PermissionError('Только управляющий группы.')
+        if action=='group_entry_get':return {'integration':mini_group.settings(bot,cid)}
+        if action=='group_entry_publish':
+            if not mini_group.publish(bot,cid,manual=True):raise ValueError('Не удалось опубликовать кнопку. Проверьте права бота.')
+            return {'notice':'Кнопка опубликована или обновлена.'}
+        key=payload.get('key');value=payload.get('value');cfg=mini_group.save(bot,cid,key,value)
+        if key=='pin' and not value:
+            ok=mini_group.unpin(bot,cid)
+        elif key in ('publish','pin','direct','quick_add') and cfg['publish']:
+            ok=mini_group.publish(bot,cid,manual=(key=='pin' and value))
+        else:ok=True
+        return {'integration':cfg,'notice':'Настройка сохранена.' if ok else 'Настройка сохранена; кнопку не удалось обновить. Проверьте права бота.'}
     if action in ('role_list','role_set'):return role_api(bot,uid,cid,payload,role)
     if action=='mini_view_set':return save_view_settings(bot,uid,cid,payload)
     if action=='group_attach':
@@ -744,13 +760,13 @@ def directive_restore(bot,uid,cid,stage,digest,token):
                 # original archived tenant ID (never remapped to the importer).
                 keep={}
                 if module=='forwarding':
-                    keep=dict(db.execute("SELECT key,value FROM settings WHERE key IN ('additional_owner_id','unified_owner_id','tenant_owner_id','google_spreadsheet_id') OR key LIKE 'unified_actor:%' OR key GLOB 'mini_role:*' OR key GLOB 'mini_view:*'"))
+                    keep=dict(db.execute("SELECT key,value FROM settings WHERE key IN ('additional_owner_id','unified_owner_id','tenant_owner_id','google_spreadsheet_id') OR key LIKE 'unified_actor:%' OR key GLOB 'mini_role:*' OR key GLOB 'mini_view:*' OR key IN ('mini_group:message_id','mini_group:pinned_id')"))
                 for t in reversed(order):db.execute('DELETE FROM '+_ident(t))
                 for t in order:
                     names=columns[t];n=len(list(db.execute('PRAGMA table_info('+_ident(t)+')')))
                     sql='SELECT '+names+' FROM '+_ident(t)
                     if module=='forwarding' and t=='settings':
-                        sql+=" WHERE key NOT IN ('additional_owner_id','unified_owner_id','google_spreadsheet_id') AND key NOT LIKE 'unified_actor:%' AND key NOT GLOB 'mini_role:*' AND key NOT GLOB 'mini_view:*'"
+                        sql+=" WHERE key NOT IN ('additional_owner_id','unified_owner_id','google_spreadsheet_id') AND key NOT LIKE 'unified_actor:%' AND key NOT GLOB 'mini_role:*' AND key NOT GLOB 'mini_view:*' AND key NOT IN ('mini_group:message_id','mini_group:pinned_id')"
                     db.executemany('INSERT INTO '+_ident(t)+'('+names+') VALUES('+','.join('?' for _ in range(n))+')',src.execute(sql))
                 if keep:db.executemany('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',keep.items())
                 if module=='finance':rebuild_finance(db)
@@ -1185,7 +1201,7 @@ async def dispatch(bot,request,heavy=None):
         if not bot.BOOT_READY.is_set():return web.json_response({'error':'Бот восстанавливает базу. Повторите позже.'},status=503,headers=headers)
         auth=request.headers.get('Authorization','')
         if not auth.startswith('tma '):raise PermissionError('Откройте приложение из Telegram.')
-        uid=authenticate(auth[4:],bot.BOT_TOKEN)
+        uid,verified_start=authenticate(auth[4:],bot.BOT_TOKEN,with_start=True)
         origin=request.headers.get('Origin')
         if origin and origin!=url(bot).removesuffix('/mini'):raise PermissionError('Неверный источник запроса.')
         if request.path=='/mini/upload':
@@ -1224,7 +1240,7 @@ async def dispatch(bot,request,heavy=None):
         if request.content_type!='application/json' or request.content_length is None or not 0<request.content_length<=16384:raise ValueError('Некорректный запрос')
         payload=await request.json()
         slow=isinstance(payload,dict) and payload.get('action') in ('export','restore_apply','restore_prepare','restore_direct','legacy_restore_apply','google_report','google_check','google_period','google_repair')
-        result=await (heavy.run(data,bot,uid,payload) if heavy and slow else asyncio.to_thread(data,bot,uid,payload))
+        result=await (heavy.run(data,bot,uid,payload,verified_start) if heavy and slow else asyncio.to_thread(data,bot,uid,payload,verified_start))
         return web.json_response(result,headers=headers)
     except PermissionError as exc:return web.json_response({'error':str(exc)},status=403,headers=headers)
     except (ValueError,TypeError,KeyError,OverflowError) as exc:return web.json_response({'error':str(exc)[:180] if isinstance(exc,ValueError) else 'Некорректный запрос или параметры.'},status=400,headers=headers)

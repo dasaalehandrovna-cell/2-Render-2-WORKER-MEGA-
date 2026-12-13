@@ -1,4 +1,4 @@
-# Mini App independent edition (2.7.87), official rclone with MEGA.
+# Mini App independent edition (2.7.88), official rclone with MEGA.
 FROM python:3.12-slim-bookworm
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -35,7 +35,7 @@ RUN case "$TARGETARCH" in amd64|arm64) ;; *) exit 1;; esac \
 WORKDIR /app
 # Strict runtime allowlist: do not copy unrelated Python files from mixed repositories.
 # Release test verifies this list against the clean source and exercises a dirty build context.
-COPY bot.py business_export.py fast_engine.py mini_app.py mini_recovery.py mini_diag.py critical_recovery.py critical_sql.py finance_business.py finance_parser.py \
+COPY bot.py business_export.py fast_engine.py mini_app.py mini_group.py mini_recovery.py mini_diag.py critical_recovery.py critical_sql.py finance_business.py finance_parser.py \
      forwarding_handlers.py forwarding_sql.py forwarding_ui.py google_auto.py google_live.py \
      google_menu.py google_sheets.py google_technical.py google_weekly.py google_visual.py mega_backup.py \
      mega_cmd.py mega_rc.py mega_restore_v275.py panel_ui.py peer_keepalive.py \
@@ -44,7 +44,7 @@ COPY bot.py business_export.py fast_engine.py mini_app.py mini_recovery.py mini_
 COPY mini_assets/ ./mini_assets/
 RUN pip install --no-cache-dir -r requirements.txt
 RUN python -m compileall -q . \
-    && python -c "import ast, importlib; from pathlib import Path; [ast.parse(p.read_text('utf-8'), filename=str(p), feature_version=(3,11)) for p in sorted(Path('.').glob('*.py'))]; [importlib.import_module(p.stem) for p in sorted(Path('.').glob('*.py'))]; print('BUILD_PREFLIGHT_OK_2783_MINI_APP')"
+    && python -c "import ast, importlib; from pathlib import Path; [ast.parse(p.read_text('utf-8'), filename=str(p), feature_version=(3,11)) for p in sorted(Path('.').glob('*.py'))]; [importlib.import_module(p.stem) for p in sorted(Path('.').glob('*.py'))]; print('BUILD_PREFLIGHT_OK_2788_MINI_APP')"
 RUN python -c "from mega_rc import local_preflight; local_preflight()"
 EXPOSE 10000
 CMD ["python", "-u", "bot.py"]

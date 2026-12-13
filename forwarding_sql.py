@@ -479,6 +479,8 @@ class ForwardStore:
         validators = {
             'finance_mode': lambda v: v in ('off','visible','silent','compact'),
             'forward_bot_messages': lambda v: v in ('0','1'),
+            **{'mini_group:'+k: (lambda v: v in ('0','1')) for k in ('publish','pin','direct','quick_add','public_balance','receipt','telegram_input')},
+            **{'mini_group:'+k: (lambda v: v.isascii() and v.isdecimal() and 0 <= int(v) < 2**52) for k in ('message_id','pinned_id')},
             'unified_owner_id': lambda v: v.isascii() and v.isdecimal() and 0 <= int(v) < 2**52,
             'additional_owner_id': lambda v: v.isascii() and v.isdecimal() and 0 <= int(v) < 2**52,
             'peer_enabled': lambda v: v in ('0','1'),
