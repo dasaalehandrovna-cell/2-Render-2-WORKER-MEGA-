@@ -140,7 +140,7 @@ def _data(bot,uid,payload):
                      'number':r['month_number']} for r in rows]}
 
 
-FULL_ACTIONS=frozenset('menu_open menu_read menu_click menu_input menu_leave forward_owner_set native_picker finance_mode export open_module google google_mode google_report google_period google_repair google_display google_check google_connect_begin google_connect_finish google_disconnect forward forward_set memory settings timer preference mode interface display_setting currency_mode month articles reserve create edit delete_preview delete assign category_save category_detail reserve_enabled reserve_save reserve_delete form_begin reminder_list reminder_save reminder_state restore_apply restore_cancel restore_prepare'.split())
+FULL_ACTIONS=frozenset('menu_open menu_read menu_click menu_input menu_leave forward_owner_set native_picker finance_mode export open_module google google_mode google_report google_period google_repair google_display google_check google_connect_begin google_connect_finish google_disconnect forward forward_set memory settings timer preference mode interface display_setting currency_mode month articles reserve parse_text telegram_edit create edit delete_preview delete assign category_save category_detail reserve_enabled reserve_save reserve_delete form_begin reminder_list reminder_save reminder_state restore_apply restore_cancel restore_prepare'.split())
 
 def _integer(value,lo,hi):
     if type(value) is not int or not lo<=value<=hi:raise ValueError('Неверное число')
@@ -158,6 +158,17 @@ def _tx(payload,currency):
     raw=payload.get('amount');note=payload.get('note','')
     if not isinstance(raw,str) or not re.fullmatch(r'-?\d{1,13}',raw) or not isinstance(note,str) or len(note)>1000:raise ValueError('Некорректная сумма или описание')
     return Transaction(int(raw),currency,note.strip(),False)
+
+
+def _text_transaction(bot,payload,currency,editing=False):
+    from finance_business import parse_financial_message
+    raw=payload.get('text')
+    if not isinstance(raw,str) or not raw.strip() or len(raw)>1000 or raw.lstrip().startswith('/') or re.search(r'(?m)^\s*(?:@[A-Za-z0-9_]{5,32}\s+)?✏️UID:',raw):raise ValueError('Введите финансовый текст до 1000 символов')
+    txs=bot._parse_edit_transaction(raw,currency) if editing else parse_financial_message(raw,default_currency=currency,allow_legacy=getattr(bot,'FINANCE_LEGACY_INPUT',True))
+    if len(txs)!=1:raise ValueError('В тексте не найдена сумма')
+    tx=txs[0]
+    if editing and (tx.currency!=currency or tx.ambiguous):raise ValueError('Нужна одна однозначная сумма в исходной валюте')
+    return tx
 
 
 def _record(store,cid,currency,payload):
@@ -783,17 +794,25 @@ def full_data(bot,uid,p,cid):
         r=s.reserve(cid,currency);return {**r,**{k:str(r[k]) for k in ('target','effective','available','balance')},'entries':[{**x,'amount_minor':str(x['amount_minor'])} for x in r['entries']]}
     rules=bot.chat_rules(cid)
     if not rules or (bot.effective_finance_mode(cid,rules) if hasattr(bot,'effective_finance_mode') else rules.finance_mode(cid))=='off':raise PermissionError('Финансы этого чата выключены.')
+    if action=='parse_text':
+        editing='uid' in p
+        if editing:_record(s,cid,currency,p)
+        tx=_text_transaction(bot,p,currency,editing)
+        return {'amount':str(tx.amount_minor),'currency':tx.currency,'note':tx.note,'ambiguous':tx.ambiguous}
+    if action=='telegram_edit':
+        rec=_record(s,cid,currency,p)
+        return bot.mini_send_edit(cid,uid,rec)
     if action=='create':
         key=p.get('request_id')
         if not isinstance(key,str) or not re.fullmatch('[0-9a-f]{32}',key):raise ValueError('Некорректный ID запроса')
-        tx=_tx(p,currency);routes=(bot.unified_routes(cid) if hasattr(bot,'unified_routes') else bot.system_routes().routes_fast(cid)) if bot.OWNER_ID else []
+        tx=_text_transaction(bot,p,currency) if 'text' in p else _tx(p,currency);routes=(bot.unified_routes(cid) if hasattr(bot,'unified_routes') else bot.system_routes().routes_fast(cid)) if bot.OWNER_ID else []
         if s.source_event_rows(cid,'web:'+str(uid)+':'+key):return {'notice':'Операция уже принята.'}
         if routes or (hasattr(rules,'get_setting') and rules.get_setting(cid,'web_create:'+str(uid)+':'+key,'')):return routed_create(bot,rules,uid,cid,key,day,tx,routes)
         inserted,_=s.add_transaction(cid,'web:'+str(uid)+':'+key,day,tx,0)
         if inserted:bot.MEGA.mark_dirty()
         return {'notice':'Операция сохранена.' if inserted else 'Операция уже принята.'}
     if action=='edit':
-        rec=_record(s,cid,currency,p);tx=_tx(p,currency)
+        rec=_record(s,cid,currency,p);tx=_text_transaction(bot,p,currency,True) if 'text' in p else _tx(p,currency)
         if not bot._finance_change(cid,rec,tx,new_day=day,expected_revision=rec['revision']):raise ValueError('Запись не изменена')
         return {'notice':'Операция изменена.'}
     if action in ('delete_preview','delete'):
