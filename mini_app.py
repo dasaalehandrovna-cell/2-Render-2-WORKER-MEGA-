@@ -359,9 +359,9 @@ def restore_access(bot,uid,cid):
 
 
 def directive_owner(bot,uid,cid):
-    # Server administrator only; a secondary owner or group admin must never
-    # use an archive to bypass the tenant access boundary.
-    return type(uid) is int and uid>0 and uid==cid==bot.OWNER_ID
+    # A configured system owner may restore the whole system from any
+    # authorized working chat. Ordinary tenants/group admins cannot.
+    return type(uid) is int and uid>0 and bool(bot.OWNER_ID) and is_owner(bot,uid) and (cid==uid or allowed(bot,uid,cid))
 
 
 def restore_preview(bot,uid,cid,token,source):
@@ -382,7 +382,7 @@ def restore_preview(bot,uid,cid,token,source):
             ids=manifest.get('chat_ids',[])
             if not isinstance(ids,list) or any(type(i) is not int or not i or abs(i)>=2**52 for i in ids):raise ValueError('Некорректные ID чатов в архиве.')
             direct=directive_owner(bot,uid,cid)
-            if not direct and any(not restore_access(bot,uid,i) for i in ids):raise PermissionError('В архиве есть чужие чаты. Откройте личный Mini App основного владельца для директивного восстановления.')
+            if not direct and any(not restore_access(bot,uid,i) for i in ids):raise PermissionError('В архиве есть чужие чаты. Директивное восстановление доступно владельцу системы.')
         count=restore.import_full(source,out)
         finance=out/f'chat_{cid}'/'finance.sqlite3'
         records=0;linked=False
@@ -414,7 +414,7 @@ def restore_preview(bot,uid,cid,token,source):
         shutil.rmtree(out)
         ticket=_signed(bot,b'MiniRestore',[uid,cid,scope_id(bot,cid),token,digest,expires,eligible])
         full_ticket=_signed(bot,b'MiniRestoreFull',[uid,cid,scope_id(bot,cid),token,archive_digest,expires])
-        return {'token':token,'digest':digest,'expires':expires,'ticket':ticket,'eligible':eligible,'records':records,'modules':count,'archive_digest':archive_digest,'full_ticket':full_ticket,'direct_allowed':direct,'chat_count':len(ids),'chat_ids':[str(i) for i in ids] if direct else [],'notice':('Архив проверен. Основной владелец может строго заменить локальные модули всех чатов архива.' if direct else 'Архив проверен. Можно подготовить полный комплект для остановленных серверов.')}
+        return {'token':token,'digest':digest,'expires':expires,'ticket':ticket,'eligible':eligible,'records':records,'modules':count,'archive_digest':archive_digest,'full_ticket':full_ticket,'direct_allowed':direct,'chat_count':len(ids),'chat_ids':[str(i) for i in ids] if direct else [],'notice':('Архив проверен. Владелец системы может строго заменить локальные модули всех чатов архива.' if direct else 'Архив проверен. Можно подготовить полный комплект для остановленных серверов.')}
 
     except BaseException:
         shutil.rmtree(stage,ignore_errors=True);raise
@@ -511,7 +511,7 @@ def web_restore_action(bot,uid,cid,p):
         archive_digest=p.get('archive_digest');full_ticket=p.get('full_ticket')
         if expires<=time.time() or not isinstance(archive_digest,str) or not re.fullmatch('[0-9a-f]{64}',archive_digest) or not isinstance(full_ticket,str) or not hmac.compare_digest(full_ticket,_signed(bot,b'MiniRestoreFull',[uid,cid,scope_id(bot,cid),token,archive_digest,expires])):raise ValueError('Подтверждение архива истекло.')
         if p['action']=='restore_direct':
-            if not directive_owner(bot,uid,cid):raise PermissionError('Директивное восстановление доступно только основному владельцу в личном чате.')
+            if not directive_owner(bot,uid,cid):raise PermissionError('Директивное восстановление доступно только владельцу системы.')
             return directive_restore(bot,uid,cid,stage,archive_digest,token)
         claimed=root/f'prepare_{uid}_{cid}_{token}'
         try:stage.rename(claimed)
@@ -588,14 +588,14 @@ def directive_restore(bot,uid,cid,stage,digest,token):
     from critical_sql import BUSINESS_TABLES,_ident
     from critical_recovery import rebuild_finance
     import restore
-    if not directive_owner(bot,uid,cid):raise PermissionError('Только основной владелец.')
+    if not directive_owner(bot,uid,cid):raise PermissionError('Только владелец системы.')
     claimed=_restore_root(bot)/f'direct_{uid}_{cid}_{token}'
     with bot.RESTORE_MUTEX:
         if bot.RESTORE_BUSY or getattr(bot,'RESTORE_ACTIVE_JOBS',{}):raise RuntimeError('Восстановление уже выполняется.')
         try:stage.rename(claimed)
         except OSError:raise ValueError('Архив уже использован или удалён.') from None
         bot.RESTORE_BUSY.add(cid);bot.RESTORE_ACTIVE_JOBS[cid]={'scope':'all'}
-    committed=0;backup_sent=False
+    committed=0;backup_sent=False;backup_path=None
     try:
         source=claimed/'upload.zip'
         if bot._file_sha256(source)!=digest:raise ValueError('Архив изменился.')
@@ -629,10 +629,18 @@ def directive_restore(bot,uid,cid,stage,digest,token):
                 stack.callback(lambda d=db:d.rollback() if d.in_transaction else None)
                 plans.append((target,module,db,src,order,columns))
             if live_ids:
-                backup=claimed/'pre_restore.zip';restore.export_business(raw.root,backup,live_ids)
-                ack=bot.TG.send_document_from_path(uid,'pre_restore_direct.zip',backup,caption='Резервная копия до директивного восстановления')
-                if not isinstance(ack,dict) or not ack.get('message_id'):raise RuntimeError('Telegram не подтвердил резервную копию. Данные не заменены.')
-                backup_sent=True
+                # Keep a durable local backup OUTSIDE the disposable upload stage.
+                # Do not depend on Telegram/network acknowledgements to restore.
+                backup_dir=Path(raw.root)/'_mini_restore_backups'
+                backup_dir.mkdir(mode=0o700,exist_ok=True)
+                backup=backup_dir/f'pre_restore_{int(time.time())}_{token}.zip'
+                restore.export_business(raw.root,backup,live_ids)
+                backup.chmod(0o600)
+                with backup.open('rb') as handle:os.fsync(handle.fileno())
+                fd=os.open(backup_dir,os.O_RDONLY)
+                try:os.fsync(fd)
+                finally:os.close(fd)
+                backup_path=backup
             for target,module,db,src,order,columns in plans:
                 # A restore is not a change of server identity or a request to
                 # connect an old external workbook. Preserve existing local ACL
@@ -665,19 +673,28 @@ def directive_restore(bot,uid,cid,stage,digest,token):
         if hasattr(bot,'tenant_directory'):bot.tenant_directory()._cached.clear()
         bot.MEGA.mark_dirty();bot.MEGA.snapshot_now('direct_restore')
         rem=len(list(out.glob('reminders/chat_*.json')))
-        return {'notice':f'Директивно восстановлено модулей: {committed}; чатов: {len({int(f.parent.name[5:]) for f in modules})}. Исходные ID сохранены. Напоминалка не изменена.', 'modules':committed,'reminder_chats':rem,'backup_sent':backup_sent}
+        return {'notice':f'Директивно восстановлено модулей: {committed}; чатов: {len({int(f.parent.name[5:]) for f in modules})}. Исходные ID сохранены. Напоминалка не изменена.'+(' Локальная резервная копия сохранена.' if backup_path else ''), 'modules':committed,'reminder_chats':rem,'backup_sent':backup_sent,'backup_saved':bool(backup_path),'backup_name':backup_path.name if backup_path else ''}
     except Exception as exc:
         if committed:
             # Per-module commits are not crash-atomic across separate WAL files.
             # Do not claim success after a partial commit; retain pre-restore ZIP.
             bot.MEGA.mark_dirty()
-            raise ValueError(f'Восстановление прервано после {committed} модулей. Используйте pre_restore_direct.zip для отката. Причина: {str(exc)[:100]}') from exc
+            raise ValueError(f'Восстановление прервано после {committed} модулей. Локальная копия для отката: {backup_path.name if backup_path else "не требовалась"}. Причина: {str(exc)[:100]}') from exc
         raise
     finally:
         shutil.rmtree(claimed,ignore_errors=True)
         with bot.RESTORE_MUTEX:
             bot.RESTORE_BUSY.discard(cid);bot.RESTORE_ACTIVE_JOBS.pop(cid,None)
 
+
+
+def restore_uploaded_business(bot,uid,cid,token,source):
+    """Authenticated manual ZIP upload: system owners restore in one action."""
+    p=restore_preview(bot,uid,cid,token,source)
+    if not p['direct_allowed']:
+        return p
+    result=directive_restore(bot,uid,cid,source.parent,p['archive_digest'],token)
+    return {**result,'restored':True,'records':p['records'],'chat_count':p['chat_count']}
 
 def _module(bot,cid,uid,action,p):
     # Services with Telegram-specific prompts retain their existing authentic workflow.
@@ -1093,12 +1110,12 @@ async def dispatch(bot,request,heavy=None):
                         if size>limit:raise ValueError('Архив слишком большой.')
                         f.write(block)
                 if size!=request.content_length:raise ValueError('Неполный архив.')
-                fn=legacy_restore_preview if legacy else restore_preview
+                fn=legacy_restore_preview if legacy else restore_uploaded_business
                 args=(bot,uid,cid,token,source,filename) if legacy else (bot,uid,cid,token,source)
                 result=await (heavy.run(fn,*args) if heavy else asyncio.to_thread(fn,*args))
                 # One-shot expiry; no polling or per-user threads.
                 transport=getattr(bot.TG,'transport',None)
-                if transport:transport.later(max(0,result['expires']-time.time()),lambda:shutil.rmtree(stage,ignore_errors=True))
+                if transport and not result.get('restored'):transport.later(max(0,result['expires']-time.time()),lambda:shutil.rmtree(stage,ignore_errors=True))
                 return web.json_response(result,headers=headers)
             except BaseException:
                 shutil.rmtree(stage,ignore_errors=True);raise

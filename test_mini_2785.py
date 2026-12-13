@@ -28,7 +28,8 @@ def test_owner_direct_replaces_unknown_group(local,tmp_path,monkeypatch):
     assert not bot.can_manage(G,U,'group')
     p=mini_app.restore_preview(bot,U,U,'d'*32,f);assert p['direct_allowed'] and str(G) in p['chat_ids'] and p['records']==2
     result=api('restore_direct',**p)
-    assert result['modules']>=4 and result['backup_sent']
+    assert result['modules']>=4 and result['backup_saved'] and not result['backup_sent']
+    assert (s.root/'_mini_restore_backups'/result['backup_name']).is_file()
     assert s.transaction_by_key(U,'new')['amount_minor']==250 and not s.transaction_by_key(U,'old')
     assert s.transaction_by_key(G,'restored')['amount_minor']==-777
     assert s.transaction_by_key(D,'outside')['amount_minor']==99
@@ -46,13 +47,15 @@ def test_nonowner_cannot_bypass(local,tmp_path):
     assert not stage.exists()
 
 
-def test_direct_requires_backup_ack(local,tmp_path,monkeypatch):
+def test_direct_no_longer_requires_telegram_ack(local,tmp_path,monkeypatch):
     s,_,_=local;s.add_transaction(U,'old',DAY,Transaction(-100,'ARS','old',False),0)
     tg=Mock();tg.send_document_from_path.return_value=None;monkeypatch.setattr(bot,'TG',tg)
     stage,f=archive(tmp_path,s);p=mini_app.restore_preview(bot,U,U,'d'*32,f)
-    with pytest.raises(RuntimeError):api('restore_direct',**p)
-    assert s.transaction_by_key(U,'old') and not s.transaction_by_key(U,'new')
-    assert not s.transaction_by_key(G,'restored') and not bot.RESTORE_BUSY
+    result=api('restore_direct',**p)
+    assert result['backup_saved'] and not result['backup_sent']
+    assert not s.transaction_by_key(U,'old') and s.transaction_by_key(U,'new')
+    assert s.transaction_by_key(G,'restored') and not bot.RESTORE_BUSY
+    tg.send_document_from_path.assert_not_called()
 
 
 def test_signed_direct_ticket_cannot_be_reused_with_altered_digest(local,tmp_path):
