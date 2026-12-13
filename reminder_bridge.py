@@ -250,7 +250,7 @@ def serve_backup(handler,bot):
         return answer(503,{'ok':False})
 
 
-KEEPALIVE_SECONDS=360
+KEEPALIVE_SECONDS=540
 
 def ping_once():
     with urllib.request.urlopen(URL+'/healthz',timeout=__import__('fast_engine').request_timeout('peer_check',default=5)) as response:

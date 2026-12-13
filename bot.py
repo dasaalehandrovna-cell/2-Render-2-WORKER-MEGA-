@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Переправа Финансы 2.7.81 — independent Mini App edition."""
+"""Переправа Финансы 2.7.82 — independent Mini App edition."""
 import asyncio
 import csv
 import hashlib
@@ -3444,6 +3444,65 @@ def _handle_update_context(update):
         if context is not None:fast_engine.TIMEOUT_CONTEXT.reset(context)
 
 
+def _mini_telegram_input(msg):
+    """Telegram is an input channel only. Never enter legacy menu/form state.
+
+    Source ledger is committed before configured copies are queued. Telegram
+    message identity is the durable deduplication key, including user forwards.
+    """
+    chat=msg.get('chat') or {};sender=msg.get('from') or {}
+    cid=chat.get('id');mid=msg.get('message_id');uid=sender.get('id')
+    if type(cid) is not int or type(mid) is not int:return
+    kind=chat.get('type') or ('private' if cid>0 else 'group')
+    if kind not in ('private','group','supergroup','channel'):return
+    human=bool(type(uid) is int and uid>0 and not sender.get('is_bot') and not msg.get('sender_chat'))
+    if kind=='private' and (not human or uid!=cid):return
+    relayed=_telegram_relay_payload(msg)
+    raw=str(msg.get('text') or msg.get('caption') or '').strip()
+    cmd=raw.split(None,1)[0].split('@',1)[0].lower() if raw else ''
+    if mini_app.restore_scope_busy(__import__(__name__),cid):
+        # HTTP 503 makes Telegram retry, rather than losing an accepted update.
+        raise RuntimeError('Finance restore in progress; retry update')
+    if human and kind=='private':
+        rules=tenant_rules(uid)
+        if not rules.account_started() and rules.remember(uid,sender.get('first_name') or str(uid),'private'):MEGA.mark_dirty()
+    if human and kind!='channel':remember_for_system_owner(cid,chat,sender)
+    if human and not relayed and raw.startswith('/'):
+        if kind=='private' and cmd in ('/start','/app','/help'):
+            return mini_app.launch(__import__(__name__),cid,uid)
+        if kind in ('group','supergroup') and cmd in ('/start','/register'):
+            if _register_group_from_command(cid,uid,chat):
+                safe_call('sendMessage',{'chat_id':cid,'text':'Группа подключена. Откройте Mini App в личном чате.'})
+        return
+    if not relayed and human and (_routing_control(raw) or _edit_body_header_present(raw) or raw in OWNER_SCOPE_BUTTONS):return
+    if not _content_payload_present(msg,raw):return
+    # Only genuine users may create local ledger entries; anonymous and bot
+    # posts are limited to explicit forwarding routes, as in the original bot.
+    rules=chat_rules(cid) if human and kind!='channel' else None
+    allowed=bool(rules and _user_can_process(cid,uid,kind) and rules.registered(cid)
+                 and (can_manage(cid,uid,kind) or (kind in ('group','supergroup') and ALLOW_GROUP_FINANCE)))
+    mode=effective_finance_mode(cid,rules) if allowed else 'off'
+    routes=unified_routes(cid) if OWNER_ID else []
+    txs=parse_message_finance(cid,raw) if allowed and mode!='off' else ()
+    day=finance_day(msg);inserted=0
+    if txs:
+        token=BUSINESS_SCOPE.set((STORE,cid,STORE.finance_id(cid)))
+        try:inserted=store_message_finance(cid,f'tg:{cid}:{mid}',day,txs,mid)
+        finally:BUSINESS_SCOPE.reset(token)
+        if inserted:MEGA.mark_dirty()
+    if routes:
+        # Even when source accounting is off, enabled destination finance
+        # routes still receive the parsed amount. No raw Telegram menu dispatch.
+        route_txs=txs or (parse_message_finance(cid,raw) if allowed else parse_financial_message(raw,allow_legacy=FINANCE_LEGACY_INPUT))
+        engine=chat_engine(cid)
+        if engine:engine.schedule(msg,route_txs,day,routes=routes)
+    if inserted and mode in ('visible','compact') and kind=='private':
+        # A concise receipt, not a second UI or a keyboard; keep source intact.
+        t=txs[0];n=abs(t.amount_minor);amount=f'{n//100:,}'.replace(',',' ')+(f'.{n%100:02d}' if n%100 else '')
+        sign='+' if t.amount_minor>0 else '−' if t.amount_minor<0 else ''
+        deferred_call('sendMessage',{'chat_id':cid,'text':f'✓ Записано: {sign}{amount} {t.currency}'})
+
+
 def _handle_update(update):
     if 'my_chat_member' in update:return handle_bot_membership(update['my_chat_member'])
     if 'chat_member' in update:return handle_account_membership(update['chat_member'])
@@ -3451,14 +3510,9 @@ def _handle_update(update):
     if cb:
         if cb.get('id'):safe_call('answerCallbackQuery',{'callback_query_id':cb['id'],'text':'Откройте Mini App'})
         return
-    msg=update.get('message') or {}
-    sender=msg.get('from') or {};chat=msg.get('chat') or {}
-    uid=sender.get('id');cid=chat.get('id')
-    if uid and cid==uid and chat.get('type')=='private' and not sender.get('is_bot'):
-        rules=tenant_rules(uid)
-        if not rules.account_started() and rules.remember(uid,sender.get('first_name') or str(uid),'private'):MEGA.mark_dirty()
-        if not _telegram_relay_payload(msg):return mini_app.launch(__import__(__name__),cid,uid)
-    # No Telegram financial input or legacy menu dispatch.
+    msg=update.get('message') or update.get('channel_post')
+    if msg:return _mini_telegram_input(msg)
+    # Edits of existing financial records are performed in Mini App.
 
 
 def _drop_rapid_webhook_button(update):
@@ -3508,7 +3562,7 @@ def _boot_diagnostic(update):
         text=render_memory.view(MEGA.transport,cache_counts={"Панели чатов":len(PANEL_UI.states),"Контексты владельцев":len(_TENANT_CONTEXTS),"Сессии Google":len(google_auto.SESSIONS)+len(google_auto.ALL_SESSIONS)+len(google_technical.SESSIONS),"Кэш папок MEGA":len(MEGA.browser_cache)})
     else:
         client=MEGA._rc.status() if MEGA._rc and MEGA.transport=='megacmd' else {}
-        text=(f'⏳ <b>Переправа 2.7.81 — восстановление</b>\nТранспорт: {escape(MEGA.transport)}\n'
+        text=(f'⏳ <b>Переправа 2.7.82 — восстановление</b>\nТранспорт: {escape(MEGA.transport)}\n'
               f'Состояние: {escape(str(status["state"]))}\nЭтап MEGAcmd: {escape(str(client.get("stage","—")))}\n'
               f'Время этапа: {client.get("stage_elapsed_s",0)} с\nПопыток входа: {client.get("login_attempts",0)}\n'
               f'Причина: {escape(str(status["reason"] or "—"))}\nФинансовые изменения пока не принимаются.\n'
@@ -3528,7 +3582,7 @@ class Handler(BaseHTTPRequestHandler):
     def _health(self,with_body):
         if self.path not in {'/health','/','/keepalive'}:
             self.send_error(404);return
-        body=json.dumps({'ok':True,'service':'pereprava-finance','version':'2.7.81','edition':BUILD_NAME,
+        body=json.dumps({'ok':True,'service':'pereprava-finance','version':'2.7.82','edition':BUILD_NAME,
                          'callback_performance':fast_engine.callback_stats(),'google_performance':google_menu.gs.latency_stats(),'restore_ready':BOOT_READY.is_set(),'mega_ready':bool(MEGA.enabled and BOOT_RECOVERY_STATUS['state']=='ready' and MEGA._worker and MEGA._worker.is_alive()),'mega_last_confirmed':int(max(MEGA.last_critical_ok,MEGA.last_full_uploaded)),'mega_last_error':bool(MEGA.last_snapshot_error or MEGA.setup_problem),'recovery_state':BOOT_RECOVERY_STATUS['state'],
                          'recovery_attempt':BOOT_RECOVERY_STATUS['attempt'],'recovery_reason':BOOT_RECOVERY_STATUS['reason'],
                          'recovery_retry_seconds':BOOT_RECOVERY_STATUS['retry_seconds'],
@@ -3596,7 +3650,7 @@ def notify_owner_ready_once():
     now=datetime.now(TZ).strftime('%Y-%m-%d %H:%M:%S %Z')
     commit=escape((os.getenv('RENDER_GIT_COMMIT') or '').strip()[:12] or '—')
     notice=(f'✅ <b>Бот запущен</b>\n'
-            f'🤖 {BUILD_NAME} · Переправа Финансы 2.7.81\n'
+            f'🤖 {BUILD_NAME} · Переправа Финансы 2.7.82\n'
             f'🧩 Интерфейс: {EDITION_DESCRIPTION}\n'
             f'🌐 Webhook: зарегистрирован\n'
             f'🕒 Старт: {now}\n'
