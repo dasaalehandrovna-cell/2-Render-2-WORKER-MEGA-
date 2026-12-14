@@ -1007,8 +1007,16 @@ class Storage:
                 WHERE l.currency=? AND l.day_key>=? AND l.day_key<? AND l.amount_minor<0
                 GROUP BY l.category_id ORDER BY expense_minor DESC LIMIT 8""",
                 (currency,start,end))]
+            movements={str(r[0]):int(r[1]) for r in db.execute(
+                "SELECT day_key,net_minor FROM daily_totals WHERE currency=? AND day_key>=? AND day_key<? ORDER BY day_key",
+                (currency,start,end))}
+            # At most 31 indexed daily aggregates. Carry forward balances on inactive days.
+            from datetime import date as _date, timedelta as _timedelta
+            cursor=_date.fromisoformat(start); last=max(movements,default=''); balance=opening; series=[]
+            while cursor.isoformat()<=last:
+                key=cursor.isoformat();balance+=movements.get(key,0);series.append({'day':key,'balance':balance});cursor+=_timedelta(days=1)
             return dict(opening=opening,income=income,expense=expense,
-                        closing=opening+income-expense,articles=cats)
+                        closing=opening+income-expense,articles=cats,series=series)
         finally:db.close()
 
     def month_movements(self,cid,month,currency,offset=0,limit=120,ascending=False):

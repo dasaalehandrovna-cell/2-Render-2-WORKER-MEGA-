@@ -85,8 +85,10 @@ def authorize_action(role,action,p):
     if not role or action not in permitted or (role=='operator' and action=='parse_text' and 'uid' in p):raise PermissionError('Недостаточно прав для этого действия.')
 
 
-VIEW_DEFAULT={'layout':'cards','bold':True,'summary':'top','order':'newest','categories':True,'balance_only':False}
-VIEW_OPTIONS={'layout':('cards','compact','table'),'bold':(True,False),'summary':('top','bottom'),'order':('newest','oldest'),'categories':(True,False),'balance_only':(True,False)}
+VIEW_PRESETS=('premium','enterprise','modules','dashboard','minimal','terminal','hybrid')
+PRESET_LAYOUT={'premium':'cards','enterprise':'table','modules':'cards','dashboard':'cards','minimal':'cards','terminal':'compact','hybrid':'table'}
+VIEW_DEFAULT={'preset':'minimal','theme':'auto','button_size':'normal','button_shape':'rounded','layout':'cards','bold':True,'summary':'top','order':'newest','categories':True,'balance_only':False}
+VIEW_OPTIONS={'preset':VIEW_PRESETS,'theme':('auto','light','dark'),'button_size':('small','normal','large'),'button_shape':('square','rounded','oval'),'layout':('cards','compact','table'),'bold':(True,False),'summary':('top','bottom'),'order':('newest','oldest'),'categories':(True,False),'balance_only':(True,False)}
 
 def view_settings(bot,uid,cid):
     rules=bot.tenant_rules(uid)
@@ -107,6 +109,7 @@ def save_view_settings(bot,uid,cid,p):
         except (ValueError,TypeError):current={}
         if not isinstance(current,dict):current={}
         current[key]=value
+        if key=='preset':current['layout']=PRESET_LAYOUT[value]
         db.execute('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(name,json.dumps(current,separators=(',',':'))))
     bot.MEGA.mark_dirty()
     return {'notice':'Настройка Mini App сохранена.','appearance':view_settings(bot,uid,cid)}
@@ -1108,7 +1111,7 @@ def full_data(bot,uid,p,cid):
     if action=='currency_mode':
         s.set_currency_view_mode(cid,currency,p.get('mode'));bot.MEGA.mark_dirty();return {'notice':'Режим валюты сохранён.'}
     if action=='month':
-        result=s.month_summary(cid,day[:7],currency);return {'summary':{k:str(result[k]) for k in ('opening','closing','income','expense')},'articles':[{**r,'expense_minor':str(r['expense_minor'])} for r in result['articles']]}
+        result=s.month_summary(cid,day[:7],currency);return {'summary':{k:str(result[k]) for k in ('opening','closing','income','expense')},'articles':[{**r,'expense_minor':str(r['expense_minor'])} for r in result['articles']],'series':[{'day':r['day'],'balance':str(r['balance'])} for r in result.get('series',[])]}
     if action=='articles':
         cat=p.get('category');cat=None if cat is None else _integer(cat,0,2**31-1)
         r=s.article_report(cid,_day(p.get('start') or day),_day(p.get('end') or day),currency,category_id=cat,page=page,limit=30)
