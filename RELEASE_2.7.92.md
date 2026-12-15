@@ -1,0 +1,6 @@
+# 2.7.92 — Personal currency precision, calendar, scoped restore
+
+- Per-user, per-chat, per-currency decimal visibility. Enabled displays both decimal digits; disabled rounds the displayed sum to a whole unit (half away from zero), without changing the exact minor units or editor values.
+- Native Mini App calendar via the button next to the date. Solid dots mark days with transactions in the selected currency; hollow dots mark days with transactions only in other currencies. Read-only authorization; no changes to data.
+- Settings → Directive restore selected chat: system owner only, preview verified business ZIP, require matching original Telegram ID, explicitly confirm replacement. No remapping, no shared-peer replacement. Strict replacement of the selected chat's finance business tables, UI business tables, routes and deliveries where present. Preserve catalog/registration, forwarding settings, Google binding, roles, user appearance, external reminders, other chat databases. Backup before replacement, queue priority MEGA snapshot afterward. Existing whole-archive workflow remains separate. Cross-chat linked copies are not rewritten.
+- No new environment variables. Local test coverage and archive import checks; actual Render/MEGA deployment must be checked separately.

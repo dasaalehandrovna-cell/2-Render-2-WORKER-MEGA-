@@ -1035,8 +1035,8 @@ class Storage:
         db=self.connect(cid)
         try:
             return {row[0] for row in db.execute(
-                'SELECT DISTINCT day_key FROM ledger WHERE day_key>=? AND day_key<? AND currency=?',
-                (start,end,currency))}
+                'SELECT DISTINCT day_key FROM ledger WHERE day_key>=? AND day_key<?'+(' AND currency=?' if currency is not None else ''),
+                (start,end,currency) if currency is not None else (start,end))}
         finally:db.close()
 
     def entries(self,cid,day,currency,page=0,category_id=None,limit=7,ascending=False,*,anchor=None):
