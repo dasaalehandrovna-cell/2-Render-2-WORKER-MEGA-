@@ -276,7 +276,7 @@ def _data(bot,uid,payload,verified_start=""):
                      'number':r['month_number'],'after':str(r['after']),'created_at':r['created_at']} for r in rows]}
 
 
-FULL_ACTIONS=frozenset('menu_open menu_read menu_click menu_input menu_leave forward_owner_set native_picker finance_mode export open_module google google_mode google_report google_period google_repair google_display google_check google_connect_begin google_connect_finish google_disconnect forward forward_set telegram_currency memory settings timer preference mode interface display_setting currency_mode month articles reserve parse_text telegram_edit create edit delete_preview delete assign category_save category_delete category_detail currency_add currency_remove reserve_enabled reserve_save reserve_delete form_begin reminder_list reminder_save reminder_state restore_apply restore_cancel restore_prepare restore_direct restore_direct_selected legacy_restore_apply legacy_restore_cancel'.split())
+FULL_ACTIONS=frozenset('menu_open menu_read menu_click menu_input menu_leave forward_owner_set native_picker finance_mode export open_module google google_mode google_report google_period google_repair google_display google_check google_connect_begin google_connect_finish google_disconnect forward forward_set telegram_currency memory settings timer preference mode interface display_setting currency_mode month articles reserve parse_text telegram_edit create edit delete_preview delete assign category_save category_delete category_detail currency_add currency_remove reserve_enabled reserve_save reserve_delete form_begin reminder_list reminder_save reminder_state restore_apply restore_cancel restore_prepare restore_direct restore_direct_selected legacy_restore_apply legacy_restore_cancel restore_cancel_all'.split())
 
 def _integer(value,lo,hi):
     if type(value) is not int or not lo<=value<=hi:raise ValueError('Неверное число')
@@ -485,6 +485,37 @@ def google_extra(bot,cid,uid,action,p):
 def _restore_root(bot):
     from pathlib import Path
     root=Path(bot.STORE.root)/'_mini_restore';root.mkdir(mode=0o700,exist_ok=True);return root
+
+
+# In-flight verification is distinct from a verified, unclaimed upload.
+# Guard the registry and stage cleanup with the same mutex as restore claims.
+_UPLOAD_CHECKS=set()
+
+
+def _clear_restore_checks(root,uid,cid):
+    import shutil
+    pattern=re.compile(rf'{uid}_{cid}_[0-9a-f]{{32}}')
+    removed=0
+    for old in root.glob(f'{uid}_{cid}_*'):
+        if not pattern.fullmatch(old.name) or not old.is_dir() or old.is_symlink():continue
+        shutil.rmtree(old);removed+=1
+    return removed
+
+
+def _check_upload_idle(bot,root,uid,cid):
+    if restore_scope_busy(bot,cid):raise ValueError('Восстановление уже выполняется. Дождитесь завершения.')
+    key=(str(root.resolve()),uid,cid)
+    if key in _UPLOAD_CHECKS:raise ValueError('Проверка архива ещё выполняется. Дождитесь её завершения.')
+    return key
+
+
+def cancel_restore_checks(bot,uid,cid):
+    if not restore_access(bot,uid,cid):raise PermissionError('Нет прав восстановления.')
+    root=_restore_root(bot)
+    with bot.RESTORE_MUTEX:
+        _check_upload_idle(bot,root,uid,cid)
+        removed=_clear_restore_checks(root,uid,cid)
+    return {'cancelled':removed,'notice':f'Отменено проверок: {removed}. Финансовые данные не изменены.'}
 
 
 def restore_access(bot,uid,cid):
@@ -1097,6 +1128,7 @@ def full_data(bot,uid,p,cid):
     if action.startswith('reminder_'):return reminder_api(bot,uid,cid,p)
     if action in ('google_period','google_repair','google_display','google_check','google_connect_begin','google_connect_finish','google_disconnect'):return google_extra(bot,cid,uid,action,p)
     if action=='restore_apply' and (scope_id(bot,cid)!=cid or (hasattr(bot,'shared_peer') and bot.shared_peer() and cid==bot.OWNER_ID)):raise ValueError('Общий контур: используйте комплект восстановления двух серверов.')
+    if action=='restore_cancel_all':return cancel_restore_checks(bot,uid,cid)
     if action in ('legacy_restore_apply','legacy_restore_cancel'):return legacy_restore_action(bot,uid,cid,p)
     if action in ('restore_apply','restore_cancel','restore_prepare','restore_direct','restore_direct_selected'):return web_restore_action(bot,uid,cid,p)
     if action in ('export','open_module','google','google_mode','google_report','forward','forward_set','forward_owner_set','native_picker','memory'):
@@ -1252,10 +1284,12 @@ async def dispatch(bot,request,heavy=None):
             limit=restore.MAX_ARCHIVE_BYTES if legacy else 40*1024*1024
             if request.content_type not in ('application/zip','application/octet-stream') or request.content_length is None or not 0<request.content_length<=limit:raise ValueError('Недопустимый размер или тип архива.')
             root=_restore_root(bot);token=uuid.uuid4().hex
-            for old in root.glob(f'{uid}_{cid}_*'):
-                if time.time()-old.stat().st_mtime>7200:shutil.rmtree(old,ignore_errors=True)
-            if len(list(root.glob(f'{uid}_{cid}_*')))>=2:raise ValueError('Отмените предыдущие проверки архива.')
-            stage=root/f'{uid}_{cid}_{token}';stage.mkdir(mode=0o700);source=stage/'upload.zip';size=0
+            with bot.RESTORE_MUTEX:
+                upload_key=_check_upload_idle(bot,root,uid,cid)
+                _clear_restore_checks(root,uid,cid)
+                stage=root/f'{uid}_{cid}_{token}';stage.mkdir(mode=0o700)
+                _UPLOAD_CHECKS.add(upload_key)
+            source=stage/'upload.zip';size=0
             try:
                 with source.open('xb') as f:
                     async for block in request.content.iter_chunked(256*1024):
@@ -1272,6 +1306,8 @@ async def dispatch(bot,request,heavy=None):
                 return web.json_response(result,headers=headers)
             except BaseException:
                 shutil.rmtree(stage,ignore_errors=True);raise
+            finally:
+                with bot.RESTORE_MUTEX:_UPLOAD_CHECKS.discard(upload_key)
         if request.content_type!='application/json' or request.content_length is None or not 0<request.content_length<=16384:raise ValueError('Некорректный запрос')
         payload=await request.json()
         slow=isinstance(payload,dict) and payload.get('action') in ('export','restore_apply','restore_prepare','restore_direct','restore_direct_selected','legacy_restore_apply','google_report','google_check','google_period','google_repair')
