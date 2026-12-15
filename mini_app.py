@@ -87,8 +87,10 @@ def authorize_action(role,action,p):
 
 VIEW_PRESETS=('premium','enterprise','modules','dashboard','minimal','terminal','hybrid')
 PRESET_LAYOUT={'premium':'cards','enterprise':'table','modules':'cards','dashboard':'cards','minimal':'cards','terminal':'compact','hybrid':'table'}
-VIEW_DEFAULT={'preset':'minimal','theme':'auto','button_size':'normal','button_shape':'rounded','layout':'cards','bold':True,'summary':'top','order':'newest','categories':True,'balance_only':False}
-VIEW_OPTIONS={'preset':VIEW_PRESETS,'theme':('auto','light','dark'),'button_size':('small','normal','large'),'button_shape':('square','rounded','oval'),'layout':('cards','compact','table'),'bold':(True,False),'summary':('top','bottom'),'order':('newest','oldest'),'categories':(True,False),'balance_only':(True,False)}
+JOURNAL_VIEWS=('classic','journal','bottom','running','compact')
+JOURNAL_FLAGS={'numbering':True,'bold':True,'categories':False,'show_time':False,'colored':True,'lines':True,'single_line':True,'sticky_totals':False}
+VIEW_DEFAULT={'journal_view':'classic',**JOURNAL_FLAGS,'preset':'minimal','theme':'auto','button_size':'normal','button_shape':'rounded','layout':'cards','summary':'top','order':'newest','balance_only':False}
+VIEW_OPTIONS={'journal_view':JOURNAL_VIEWS,**{k:(True,False) for k in JOURNAL_FLAGS},'preset':VIEW_PRESETS,'theme':('auto','light','dark'),'button_size':('small','normal','large'),'button_shape':('square','rounded','oval'),'layout':('cards','compact','table'),'summary':('top','bottom'),'order':('newest','oldest'),'balance_only':(True,False)}
 
 def view_settings(bot,uid,cid):
     rules=bot.tenant_rules(uid)
@@ -110,6 +112,7 @@ def save_view_settings(bot,uid,cid,p):
         if not isinstance(current,dict):current={}
         current[key]=value
         if key=='preset':current['layout']=PRESET_LAYOUT[value]
+        if key=='journal_view':current['summary']='bottom' if value=='bottom' else 'top'
         db.execute('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(name,json.dumps(current,separators=(',',':'))))
     bot.MEGA.mark_dirty()
     return {'notice':'Настройка Mini App сохранена.','appearance':view_settings(bot,uid,cid)}
@@ -250,12 +253,13 @@ def _data(bot,uid,payload,verified_start=""):
         saved=bot.STORE.panel(cid).get('currency')
         if saved in bot.STORE.currencies(cid):currency=saved
     appearance=view_settings(bot,uid,cid)
-    currency,codes,summary,count,rows,more=bot.STORE.mini_day(cid,day,currency,page=page,ascending=appearance['order']=='oldest')
-    return {'chat':str(cid),'role':role,'appearance':appearance,'day':day,'currency':currency,'currencies':codes,'page':page,'more':more,
+    currency,codes,summary,count,rows,more=bot.STORE.mini_day(cid,day,currency,page=page,ascending=appearance['order']=='oldest',journal=True)
+    reserve=summary.pop('_reserve')
+    return {'reserve':{k:(v if k=='enabled' else str(v)) for k,v in reserve.items()},'chat':str(cid),'role':role,'appearance':appearance,'day':day,'currency':currency,'currencies':codes,'page':page,'more':more,
             'summary':{k:str(v) for k,v in summary.items()},'count':count,
             'rows':[{'uid':r['uid'],'revision':r['revision'],'amount':str(r['amount_minor']),
                      'note':r['note'],'category':r['category_name'] or ('Без статьи' if r['amount_minor']<0 else ''),
-                     'number':r['month_number']} for r in rows]}
+                     'number':r['month_number'],'after':str(r['after']),'created_at':r['created_at']} for r in rows]}
 
 
 FULL_ACTIONS=frozenset('menu_open menu_read menu_click menu_input menu_leave forward_owner_set native_picker finance_mode export open_module google google_mode google_report google_period google_repair google_display google_check google_connect_begin google_connect_finish google_disconnect forward forward_set telegram_currency memory settings timer preference mode interface display_setting currency_mode month articles reserve parse_text telegram_edit create edit delete_preview delete assign category_save category_delete category_detail currency_add currency_remove reserve_enabled reserve_save reserve_delete form_begin reminder_list reminder_save reminder_state restore_apply restore_cancel restore_prepare restore_direct legacy_restore_apply legacy_restore_cancel'.split())
@@ -1115,7 +1119,7 @@ def full_data(bot,uid,p,cid):
     if action=='currency_mode':
         s.set_currency_view_mode(cid,currency,p.get('mode'));bot.MEGA.mark_dirty();return {'notice':'Режим валюты сохранён.'}
     if action=='month':
-        result=s.month_summary(cid,day[:7],currency);return {'summary':{k:str(result[k]) for k in ('opening','closing','income','expense')},'articles':[{**r,'expense_minor':str(r['expense_minor'])} for r in result['articles']],'series':[{'day':r['day'],'balance':str(r['balance'])} for r in result.get('series',[])]}
+        result=s.month_summary(cid,day[:7],currency);reserve=s.reserve_summary(cid,currency,result['closing']);return {'reserve':{k:(v if k=='enabled' else str(v)) for k,v in reserve.items()},'summary':{k:str(result[k]) for k in ('opening','closing','income','expense')},'articles':[{**r,'expense_minor':str(r['expense_minor'])} for r in result['articles']],'series':[{'day':r['day'],'balance':str(r['balance'])} for r in result.get('series',[])]}
     if action=='articles':
         cat=p.get('category');cat=None if cat is None else _integer(cat,0,2**31-1)
         r=s.article_report(cid,_day(p.get('start') or day),_day(p.get('end') or day),currency,category_id=cat,page=page,limit=30)

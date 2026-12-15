@@ -1,4 +1,4 @@
-# Mini App independent edition (2.7.90), official rclone with MEGA.
+# Mini App independent edition (2.7.91), official rclone with MEGA.
 FROM python:3.12-slim-bookworm
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -44,7 +44,7 @@ COPY bot.py business_export.py fast_engine.py mini_app.py mini_group.py mini_rec
 COPY mini_assets/ ./mini_assets/
 RUN pip install --no-cache-dir -r requirements.txt
 RUN python -m compileall -q . \
-    && python -c "import ast, importlib; from pathlib import Path; [ast.parse(p.read_text('utf-8'), filename=str(p), feature_version=(3,11)) for p in sorted(Path('.').glob('*.py'))]; [importlib.import_module(p.stem) for p in sorted(Path('.').glob('*.py'))]; print('BUILD_PREFLIGHT_OK_2790_MINI_APP')"
+    && python -c "import ast, importlib; from pathlib import Path; [ast.parse(p.read_text('utf-8'), filename=str(p), feature_version=(3,11)) for p in sorted(Path('.').glob('*.py'))]; [importlib.import_module(p.stem) for p in sorted(Path('.').glob('*.py'))]; print('BUILD_PREFLIGHT_OK_2791_MINI_APP')"
 RUN python -c "from mega_rc import local_preflight; local_preflight()"
 EXPOSE 10000
 CMD ["python", "-u", "bot.py"]

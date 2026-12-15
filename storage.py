@@ -1058,7 +1058,7 @@ class Storage:
                 rows=[dict(r) for r in db.execute(sql,args)]
             return rows[:limit],len(rows)>limit
 
-    def mini_day(self,cid,day,currency='',page=0,limit=30,ascending=False):
+    def mini_day(self,cid,day,currency='',page=0,limit=30,ascending=False,*,journal=False):
         """One read snapshot for Mini App: exact totals and bounded ledger page."""
         with closing(self.connect(cid)) as db:
             db.execute('BEGIN')
@@ -1075,15 +1075,27 @@ class Storage:
             order='ASC' if ascending else 'DESC'
             sign='+' if ascending else '-'
             rows=[dict(r) for r in db.execute(f"""WITH p AS MATERIALIZED (
-                SELECT l.id,l.uid,l.revision,l.amount_minor,l.note,c.name category_name
+                SELECT l.id,l.uid,l.revision,l.amount_minor,l.note,l.created_at,c.name category_name
                 FROM ledger l LEFT JOIN categories c ON c.id=l.category_id
                 WHERE l.day_key=? AND l.currency=? ORDER BY l.id {order} LIMIT ? OFFSET ?),
                 prefix AS MATERIALIZED (SELECT COUNT(*) n FROM ledger WHERE currency=? AND day_key>=?
                     AND (day_key,id)<=(?,(SELECT id FROM p ORDER BY id {order} LIMIT 1)))
                 SELECT p.*,prefix.n{sign}(ROW_NUMBER() OVER (ORDER BY p.id {order})-1) month_number
                 FROM p CROSS JOIN prefix ORDER BY p.id {order}""",(day,currency,limit+1,page*limit,currency,day[:7]+'-01',day))]
+            summary=dict(opening=opening,income=income,expense=expense,closing=opening+income-expense,chat_balance=balance)
+            if journal:
+                # Same reserve semantics as 2.7.70.20, read in the ledger snapshot.
+                summary['_reserve']=self.reserve_summary(cid,currency,balance,_db=db)
+                if rows:
+                    cmp='<' if ascending else '<='
+                    prefix=db.execute('SELECT COALESCE(SUM(amount_minor),0) FROM ledger WHERE day_key=? AND currency=? AND id'+cmp+'?',(day,currency,rows[0]['id'])).fetchone()[0]
+                    value=opening+prefix
+                    for row in rows:
+                        if ascending:value+=row['amount_minor']
+                        row['after']=value
+                        if not ascending:value-=row['amount_minor']
             db.execute('COMMIT')
-        return currency,codes,dict(opening=opening,income=income,expense=expense,closing=opening+income-expense,chat_balance=balance),count,rows[:limit],len(rows)>limit
+        return currency,codes,summary,count,rows[:limit],len(rows)>limit
 
     def previous_operation_anchor(self,cid,day,currency,first_id,limit,ascending=False):
         # Seek in the opposite direction. One extra ID marks the previous page's anchor.
