@@ -950,6 +950,7 @@ def mega_settings_view(status, listing=None, loading=False, page=0, folder="", t
         mc=status['megacmd'];text+=f"MEGAcmd: {'✅ сессия инициализирована' if mc.get('running') else '⚠️ не готов'} · входов: {mc.get('starts',0)}\n"
     if status.get('last_critical_ms') is not None:
         text+=f"⚡ Последняя критическая загрузка: {status['last_critical_ms']} мс\n"
+    if status.get('restore_snapshot_pending'):text+='⏳ После ручного восстановления: снимок ожидает подтверждения MEGA.\n'
     if status.get('snapshot_running'):text+='⏳ Сейчас отправляется полный снимок.\n'
     if status.get('last_error'):text+='⚠️ Последняя ошибка: '+escape(str(status['last_error']))+'\n'
     if status.get('setup_problem'):text+='❌ Подключение: '+escape(str(status['setup_problem']))+'\n'

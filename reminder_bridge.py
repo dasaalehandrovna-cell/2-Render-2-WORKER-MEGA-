@@ -232,7 +232,10 @@ def serve_backup(handler,bot):
         except (BrokenPipeError,ConnectionResetError):pass # cloud result remains durable; client retries by content hash
     if not KEY or not hmac.compare_digest(handler.headers.get('Authorization',''),'Bearer '+KEY) or handler.headers.get('X-Module')!='reminders':
         return answer(403,{'ok':False})
-    if not bot.BOOT_READY.is_set():return answer(503,{'ok':False})
+    if not bot.BOOT_READY.is_set():return answer(503,{'ok':False,'error':'MEGA_BOOT_PENDING'})
+    if not bot.MEGA.enabled or bot.MEGA._rclone_env is None:
+        reason=bot.MEGA.setup_problem or 'MEGA_NOT_READY'
+        return answer(503,{'ok':False,'error':reason})
     body={}
     try:
         n=int(handler.headers.get('Content-Length','0'))

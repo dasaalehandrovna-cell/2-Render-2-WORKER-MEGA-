@@ -23,7 +23,7 @@ button,select,input{border:1px solid var(--border);border-radius:11px}button{bac
 #dayview[data-layout=table] .record{display:grid;grid-template-columns:24px minmax(0,1fr) auto;align-items:center;gap:6px;border:0;border-bottom:1px solid var(--border);border-radius:0;margin:0;padding:9px 5px}#dayview[data-layout=table] .record .bar{grid-column:1/-1;justify-content:end;border:0;padding:0}#dayview[data-layout=table].no-edit .record{grid-template-columns:minmax(0,1fr) auto}
 #dayview.plain-amount .record strong,#dayview.plain-amount .totals strong{font-weight:500}#dayview.hide-categories .record-category{display:none}#dayview.balance-only .sticky,#dayview.balance-only #operations,#dayview.balance-only .pagination,#dayview.balance-only .totals .tile:not(.wide){display:none}#dayview.summary-bottom #totals{margin:16px 0 0}
 .settings-group>h2{margin:0 0 10px}.settings-group>label{display:flex;justify-content:space-between;align-items:center;gap:12px;border-top:1px solid var(--soft-border);padding:10px 0;margin:0}.settings-group>label select{width:48%;min-width:110px}.settings-group>button{width:100%;margin:6px 0}
-/* 2.7.89 — seven native presets, shared ledger */
+/* 2.7.90 — seven native presets, shared ledger */
 :root{--control-radius:11px;--control-min:46px;--control-pad:11px;--control-font:14px;--panel-radius:16px;--hero:#24558d}
 :root[data-theme=light]{color-scheme:light;--bg:#fff;--surface:#fff;--card:#f2f4f8;--fg:#17212b;--hint:#59697a;--accent:#245caa;--button:#fff;--positive:#187348;--negative:#ad333a}
 :root[data-theme=dark],:root[data-preset=premium][data-theme=auto]{color-scheme:dark;--bg:#101827;--surface:#172235;--card:#101827;--fg:#eef3fb;--hint:#abb9ce;--accent:#79b8ff;--button:#10233a;--positive:#77d9a6;--negative:#ff9fa2;--hero:#203b60}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Переправа Финансы 2.7.89 — independent Mini App edition."""
+"""Переправа Финансы 2.7.90 — independent Mini App edition."""
 import asyncio
 import csv
 import hashlib
@@ -645,11 +645,7 @@ def _apply_restore(cid,job):
              + 'Старые данные не удалялись.')
         RESTORE_STATUS.pop(cid,None)
         tenant_rules(cid).refresh_historical()
-        MEGA.mark_dirty()
-        # Separate urgent worker bypasses twelve-hour snapshot cadence after import.
-        scheduled=MEGA.snapshot_now()
-        msg+=(' MEGA: свежий снимок отправляется в фоне.' if scheduled else
-              ' ⚠️ MEGA: соединение не настроено; локальные записи сохранены.')
+        msg+=mini_recovery.snapshot_notice(mini_recovery.request_snapshot(__import__(__name__)))
         open_dashboard(cid,reset=True,force_keyboard=True,notice=msg)
         deferred_call('sendMessage',{'chat_id':cid,'text':msg})
     except Exception as exc:
@@ -1931,7 +1927,7 @@ def handle_menu(cid,uid,txt,reply=None,chat_type=None,*,already_canceled=False):
                 render(cid,notice='⏳ Обновляю список непосредственно из MEGA')
                 return True
             if txt=='🔄 Обновить MEGA':
-                if MEGA.snapshot_now():
+                if mini_recovery.request_snapshot(__import__(__name__)) in ('queued','waiting_connection'):
                     render(cid,notice='⏳ Запрошен новый полный снимок всех построчных SQLite. Результат появится после реальной загрузки.')
                 else:
                     reason=MEGA.critical_status().get('setup_problem') or 'MEGA_NOT_CONNECTED'
@@ -1962,7 +1958,7 @@ def handle_menu(cid,uid,txt,reply=None,chat_type=None,*,already_canceled=False):
                 render(cid,notice='⏳ Готовлю файл для отправки через Telegram')
                 return True
             if txt=='📸 Снимок сейчас':
-                ok=MEGA.snapshot_now()
+                ok=mini_recovery.request_snapshot(__import__(__name__)) in ('queued','waiting_connection')
                 render(cid,notice=('⏳ Запрос снимка принят. Ожидается подтверждение загрузки MEGA.' if ok else
                                    '❌ MEGA отключена или ещё не подключена; отправки не было.'))
                 return True
@@ -3699,7 +3695,7 @@ def _boot_diagnostic(update):
         text=render_memory.view(MEGA.transport,cache_counts={"Панели чатов":len(PANEL_UI.states),"Контексты владельцев":len(_TENANT_CONTEXTS),"Сессии Google":len(google_auto.SESSIONS)+len(google_auto.ALL_SESSIONS)+len(google_technical.SESSIONS),"Кэш папок MEGA":len(MEGA.browser_cache)})
     else:
         client=MEGA._rc.status() if MEGA._rc and MEGA.transport=='megacmd' else {}
-        text=(f'⏳ <b>Переправа 2.7.89 — восстановление</b>\nТранспорт: {escape(MEGA.transport)}\n'
+        text=(f'⏳ <b>Переправа 2.7.90 — восстановление</b>\nТранспорт: {escape(MEGA.transport)}\n'
               f'Состояние: {escape(str(status["state"]))}\nЭтап MEGAcmd: {escape(str(client.get("stage","—")))}\n'
               f'Время этапа: {client.get("stage_elapsed_s",0)} с\nПопыток входа: {client.get("login_attempts",0)}\n'
               f'Причина: {escape(str(status["reason"] or "—"))}\nФинансовые изменения пока не принимаются.\n'
@@ -3719,8 +3715,8 @@ class Handler(BaseHTTPRequestHandler):
     def _health(self,with_body):
         if self.path not in {'/health','/','/keepalive'}:
             self.send_error(404);return
-        body=json.dumps({'ok':True,'service':'pereprava-finance','version':'2.7.89','edition':BUILD_NAME,
-                         'callback_performance':fast_engine.callback_stats(),'google_performance':google_menu.gs.latency_stats(),'restore_ready':BOOT_READY.is_set(),'mega_ready':bool(MEGA.enabled and BOOT_RECOVERY_STATUS['state']=='ready' and MEGA._worker and MEGA._worker.is_alive()),'mega_last_confirmed':int(max(MEGA.last_critical_ok,MEGA.last_full_uploaded)),'mega_last_error':bool(MEGA.last_snapshot_error or MEGA.setup_problem),'recovery_state':BOOT_RECOVERY_STATUS['state'],
+        body=json.dumps({'ok':True,'service':'pereprava-finance','version':'2.7.90','edition':BUILD_NAME,
+                         'callback_performance':fast_engine.callback_stats(),'google_performance':google_menu.gs.latency_stats(),'restore_ready':BOOT_READY.is_set(),'mega_ready':bool(MEGA.enabled and BOOT_RECOVERY_STATUS['state']=='ready' and MEGA._worker and MEGA._worker.is_alive()),'mega_last_confirmed':int(max(MEGA.last_critical_ok,MEGA.last_full_uploaded)),'mega_last_error':bool(MEGA.last_snapshot_error or MEGA.setup_problem),'mega_restore_snapshot_pending':bool(MEGA.pending_restore()),'mega_setup_problem':MEGA.setup_problem,'recovery_state':BOOT_RECOVERY_STATUS['state'],
                          'recovery_attempt':BOOT_RECOVERY_STATUS['attempt'],'recovery_reason':BOOT_RECOVERY_STATUS['reason'],
                          'recovery_retry_seconds':BOOT_RECOVERY_STATUS['retry_seconds'],
                          'mega_boot_fallback_reason':MEGA.boot_fallback_reason,
@@ -3787,13 +3783,15 @@ def notify_owner_ready_once():
     now=datetime.now(TZ).strftime('%Y-%m-%d %H:%M:%S %Z')
     commit=escape((os.getenv('RENDER_GIT_COMMIT') or '').strip()[:12] or '—')
     notice=(f'✅ <b>Бот запущен</b>\n'
-            f'🤖 {BUILD_NAME} · Переправа Финансы 2.7.89\n'
+            f'🤖 {BUILD_NAME} · Переправа Финансы 2.7.90\n'
             f'🧩 Интерфейс: {EDITION_DESCRIPTION}\n'
             f'🌐 Webhook: зарегистрирован\n'
             f'🕒 Старт: {now}\n'
             f'📦 Render commit: {commit}\n'
             f'💰 SQLite: локальная построчная база каждого чата\n'
             f"☁️ MEGA: {escape(BOOT_RECOVERY_STATUS['state'])}\n"
+            f"Причина: {escape(BOOT_RECOVERY_STATUS['reason'] or '—')}\n"
+            f"Снимок после восстановления: {'ожидает MEGA' if MEGA.pending_restore() else 'нет ожидающей заявки'}\n"
             f'/start')
     # A failed Telegram request may be retried, but a successful notification is sent only once.
     for n in range(3):
@@ -3837,7 +3835,12 @@ def _recovery_bootstrap():
     """Bounded recovery; launch even when MEGA is absent or unreachable."""
     BOOT_RECOVERY_STATUS.update(state='restoring',retry_seconds=0)
     try:
+        BOOT_RECOVERY_STATUS['attempt']=1
         result=mini_recovery.recover(MEGA)
+        if result['state']=='degraded' and result.get('reason') in ('MEGA_BOOT_TIMEOUT','MEGA_RESTORE_NETWORK','MEGA_RESTORE_NETWORK_OR_TIMEOUT','MEGA_RESTORE_TIMEOUT','MEGA_RESTORE_TIMEOUTEXPIRED','RCD_START_FAILED') and not MEGA.pending_restore():
+            LOG.warning('MEGA cold restore retry before admitting business requests: %s',result['reason'])
+            BOOT_RECOVERY_STATUS.update(attempt=2,reason=result['reason'])
+            result=mini_recovery.recover(MEGA,timeout=120)
     except Exception as exc:
         result={'state':'degraded','reason':type(exc).__name__}
     LOG.info('Mini App startup recovery: %s',result)
@@ -3848,6 +3851,7 @@ def _recovery_bootstrap():
     except Exception:LOG.exception('Local catalogue refresh failed')
     BOOT_RECOVERY_STATUS.update(state=result['state'],reason=result.get('reason',''),retry_seconds=0)
     BOOT_READY.set()
+    if result['state']=='degraded' and MEGA.pending_restore():mini_recovery.start_reconnect(__import__(__name__))
     # Do not publish incomplete/empty cloud projections after failed cold restore.
     if result['state'] in ('ready','local_only'):
         try:google_auto.start(__import__(__name__))

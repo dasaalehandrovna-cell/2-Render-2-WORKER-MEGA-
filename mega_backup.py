@@ -154,6 +154,44 @@ class MegaSnapshots:
         self.snapshot_running = False
         self.last_snapshot_files = 0
         self.on_snapshot_result = None
+        self.restore_request_lock = threading.RLock()
+        self.reconnect_lock = threading.Lock()
+        self.reconnect_requested = threading.Event()
+        self.reconnect_thread = None
+
+    def pending_restore(self):
+        path=self.data_dir/'_mega_restore_pending.json'
+        try:
+            return json.loads(path.read_text('utf-8'))
+        except FileNotFoundError:return None
+
+    def queue_restore_snapshot(self, modules=()):
+        """Persist a priority request even when the cloud transport is down."""
+        if not self.enabled:return 'disabled'
+        with self.restore_request_lock:
+            old=self.pending_restore() or {}
+            names=sorted(set(old.get('modules',[])) | set(modules))
+            self.data_dir.mkdir(parents=True,exist_ok=True)
+            path=self.data_dir/'_mega_restore_pending.json'
+            tmp=path.with_suffix('.tmp')
+            with tmp.open('w',encoding='utf-8') as f:
+                json.dump({'id':uuid.uuid4().hex,'modules':names},f);f.flush();os.fsync(f.fileno())
+            os.replace(tmp,path)
+            fd=os.open(self.data_dir,os.O_RDONLY)
+            try:os.fsync(fd)
+            finally:os.close(fd)
+        self.mark_dirty()
+        if self.snapshot_now('manual_restore'):return 'queued'
+        self.reconnect_requested.set()
+        return 'waiting_connection'
+
+    def finish_restore_snapshot(self, request):
+        if not request:return
+        with self.restore_request_lock:
+            if self.pending_restore()==request:
+                (self.data_dir/'_mega_restore_pending.json').unlink(missing_ok=True)
+                LOG.info('MEGA manual restore snapshot confirmed')
+
 
     def mark_dirty(self):
         if self.enabled:
@@ -331,7 +369,9 @@ class MegaSnapshots:
 
     def _loop(self):
         # Only bootstrap a new snapshot when no complete v2 base was restored.
-        if not self._active_stamp and any(self.data_dir.glob('chat_*/*.sqlite3')):
+        if self.pending_restore():
+            self.snapshot_now(reason='manual_restore')
+        elif not self._active_stamp and any(self.data_dir.glob('chat_*/*.sqlite3')):
             self.snapshot_now(reason='bootstrap')
         while not self.stop.is_set():
             self.snapshot_wake.wait(self.poll_seconds)
@@ -352,8 +392,10 @@ class MegaSnapshots:
             LOG.info('MEGA full snapshot started (reason=%s)',reason)
             self.snapshot_running=True
             try:
+                request=self.pending_restore()
                 uploaded=self.snapshot()
                 if uploaded:
+                    self.finish_restore_snapshot(request)
                     self.last_success=time.monotonic()
                     self.last_full_uploaded=time.time()
                     self.failure_count=0
@@ -369,6 +411,8 @@ class MegaSnapshots:
                         except Exception:LOG.exception('MEGA snapshot UI notification failed')
                 else:
                     self.last_snapshot_error='NO_LOCAL_SQLITE_FILES'
+                    if request:
+                        self.urgent_snapshot.set();self.next_retry=time.monotonic()+60
                     self.snapshot_running=False
                     if callable(self.on_snapshot_result):
                         try:self.on_snapshot_result(0,self.last_snapshot_error)
@@ -884,5 +928,6 @@ class MegaSnapshots:
                 'last_error': self.last_snapshot_error,
                 'setup_problem': self.setup_problem or ('' if self.enabled else 'MEGA_ENABLED=0'),
                 'snapshot_running':self.snapshot_running,
+                'restore_snapshot_pending':bool(self.pending_restore()),
                 'remote_dir':self.remote_dir, 'last_snapshot_files':self.last_snapshot_files,
                 'transport':self.transport, 'last_critical_ms':self.last_critical_ms, 'rcd':self._rc.status() if self._rc and self.transport=='rcd' else None, 'megacmd':self._rc.status() if self._rc and self.transport=='megacmd' else None}

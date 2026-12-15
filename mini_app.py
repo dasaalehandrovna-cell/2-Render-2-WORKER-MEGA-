@@ -602,8 +602,10 @@ def legacy_restore_action(bot,uid,cid,p):
         path=claimed/'legacy.db'
         if bot._file_sha256(path)!=digest:raise ValueError('Файл изменился.')
         outcome=restore.perform(bot.STORE.physical_storage(),path,kind,scope,mode=='all',source_cid=source_cid)
-        bot.tenant_rules(uid).refresh_historical();bot.MEGA.mark_dirty();bot.MEGA.snapshot_now()
-        return {'notice':f'Добавлено: {outcome["inserted"]}; нулевых: {outcome["zero"]}; пропущено дублей: {outcome["skipped"]}. Существующие записи сохранены.', 'records':outcome['total']}
+        bot.tenant_rules(uid).refresh_historical()
+        import mini_recovery
+        state=mini_recovery.request_snapshot(bot)
+        return {'mega_snapshot':state,'notice':f'Добавлено: {outcome["inserted"]}; нулевых: {outcome["zero"]}; пропущено дублей: {outcome["skipped"]}. Существующие записи сохранены.'+mini_recovery.snapshot_notice(state), 'records':outcome['total']}
     finally:
         shutil.rmtree(claimed,ignore_errors=True)
         with bot.RESTORE_MUTEX:
@@ -684,8 +686,9 @@ def web_restore_action(bot,uid,cid,p):
             except BaseException:
                 if db.in_transaction:db.execute('ROLLBACK')
                 raise
-        bot.MEGA.mark_dirty();bot.MEGA.snapshot_now()
-        return {'notice':'Финансы строго заменены. Настройки, пересылка и напоминания не изменены.'}
+        import mini_recovery
+        state=mini_recovery.request_snapshot(bot,[f'chat_{cid}/finance.sqlite3'])
+        return {'mega_snapshot':state,'notice':'Финансы строго заменены. Настройки, пересылка и напоминания не изменены.'+mini_recovery.snapshot_notice(state)}
     finally:
         shutil.rmtree(claimed,ignore_errors=True)
         with bot.RESTORE_MUTEX:bot.RESTORE_BUSY.discard(cid)
@@ -786,9 +789,10 @@ def directive_restore(bot,uid,cid,stage,digest,token):
                 if cache is not None:cache.clear()
             r._disabled_cache=None;r._account_started=None
         if hasattr(bot,'tenant_directory'):bot.tenant_directory()._cached.clear()
-        bot.MEGA.mark_dirty();bot.MEGA.snapshot_now('direct_restore')
+        import mini_recovery
+        state=mini_recovery.request_snapshot(bot,[f.relative_to(out).as_posix() for f in modules])
         rem=len(list(out.glob('reminders/chat_*.json')))
-        return {'notice':f'Директивно восстановлено модулей: {committed}; чатов: {len({int(f.parent.name[5:]) for f in modules})}. Исходные ID сохранены. Напоминалка не изменена.'+(' Локальная резервная копия сохранена.' if backup_path else ''), 'modules':committed,'reminder_chats':rem,'backup_sent':backup_sent,'backup_saved':bool(backup_path),'backup_name':backup_path.name if backup_path else ''}
+        return {'notice':f'Директивно восстановлено модулей: {committed}; чатов: {len({int(f.parent.name[5:]) for f in modules})}. Исходные ID сохранены. Напоминалка не изменена.'+(' Локальная резервная копия сохранена.' if backup_path else '')+mini_recovery.snapshot_notice(state), 'mega_snapshot':state,'modules':committed,'reminder_chats':rem,'backup_sent':backup_sent,'backup_saved':bool(backup_path),'backup_name':backup_path.name if backup_path else ''}
     except Exception as exc:
         if committed:
             # Per-module commits are not crash-atomic across separate WAL files.
