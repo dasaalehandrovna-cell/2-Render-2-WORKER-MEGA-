@@ -179,6 +179,8 @@ def data(bot,uid,payload,verified_start=""):
         action=payload.get('action')
         if isinstance(action,str) and action.startswith(('restore_','legacy_restore_')):
             bot.LOG.warning('RESTORE API failed action=%s target=%s type=%s',action[:48],cid,type(exc).__name__)
+        elif action in ('chat_audit','chat_reconcile','chats','forward'):
+            bot.LOG.warning('CHAT API failed action=%s target=%s type=%s',action,cid,type(exc).__name__)
         elif isinstance(action,str) and (action in FORM_KINDS or action in ('delete','category_delete','currency_add','currency_remove','currency_mode','reserve_enabled','mini_view_set','finance_mode','display_setting')):
             bot.LOG.warning('MINI mutation failed action=%s target=%s type=%s',action[:48],cid,type(exc).__name__)
         raise
@@ -187,36 +189,97 @@ def data(bot,uid,payload,verified_start=""):
         sample('api',(time.perf_counter()-begun)*1000,failed);BUSINESS_SCOPE.reset(token)
 
 
+def confirm_catalog_group(bot,uid,cid,title,kind):
+    """Telegram already confirmed bot membership. Do not transfer existing ownership."""
+    rules=bot.system_routes()
+    changed=rules.catalog_seen(cid,title,kind)
+    if kind!='channel':
+        owner=bot.chat_owner(cid)
+        account=owner if owner is not None else uid
+        # The system catalogue is global; a finance cabinet still needs its
+        # own verified administrator and must never steal another tenant.
+        if owner is None or not bot.tenant_rules(account).registered(cid):
+            try:
+                m=bot.TG.call('getChatMember',{'chat_id':cid,'user_id':account},timeout=5)
+                if isinstance(m,dict) and m.get('status') in ('creator','administrator') and rules.catalog_status(cid)!='left':
+                    own=bot.tenant_rules(account)
+                    bot.tenant_directory().claim(cid,account,own)
+                    changed=own.remember(cid,title,kind) or changed
+            except Exception as exc:bot.LOG.info('CHAT finance attach not confirmed chat=%s type=%s',cid,type(exc).__name__)
+    if changed:
+        bot.MEGA.mark_dirty()
+        bot.LOG.info('CHAT catalogue confirmed chat=%s kind=%s',cid,kind)
+    return changed
+
+
+def check_restore_route_targets(bot,uid,source,target,modules,allowed):
+    """Check only referenced group recipients, before SQLite write transactions."""
+    import restore
+    from contextlib import closing
+    candidates=set()
+    for f in modules:
+        if f.stem!='forwarding':continue
+        with closing(restore.ro_sqlite(f)) as db:
+            candidates.update(int(r[0]) for r in db.execute('SELECT dest_chat FROM routes WHERE normal_enabled=1 OR finance_enabled=1'))
+    candidates={c for c in candidates if c<0 and c not in (source,target) and c not in allowed}
+    if not candidates:return allowed
+    # No call for a runtime without Telegram credentials (offline test/import).
+    if not bot.BOT_TOKEN:return allowed
+    try:
+        me=bot.TG.call('getMe',timeout=5);bid=int(me['id'])
+    except Exception:return allowed
+    for cid in sorted(candidates):
+        try:
+            member=bot.TG.call('getChatMember',{'chat_id':cid,'user_id':bid},timeout=5)
+            if member.get('status') not in ('creator','administrator','member') and not (member.get('status')=='restricted' and member.get('is_member')):continue
+            info=bot.TG.call('getChat',{'chat_id':cid},timeout=5)
+            if info.get('id')!=cid or info.get('type') not in ('group','supergroup','channel'):continue
+            # Do not create another chat's business database during migration.
+            # Record only verified routing metadata; audit attaches its cabinet separately.
+            if bot.system_routes().catalog_seen(cid,info.get('title') or str(cid),info['type']):bot.MEGA.mark_dirty()
+            if not bot.system_routes().registered(cid):continue
+            allowed.add(cid)
+            bot.LOG.info('RESTORE route verified chat=%s',cid)
+        except Exception as exc:bot.LOG.info('RESTORE route unconfirmed chat=%s type=%s',cid,type(exc).__name__)
+    return allowed
+
+
 def audit_known_chats(bot,uid,payload):
-    """Read-only, paged Telegram checks. No discovery of arbitrary private chats."""
+    """Paged Telegram checks; positive membership updates the global catalogue."""
     if not is_owner(bot,uid):raise PermissionError('Проверка всех чатов доступна владельцу системы.')
     page=payload.get('page',0)
     if type(page) is not int or not 0<=page<=10000:raise ValueError('Некорректная страница.')
     accounts=bot.system_owner_ids() if hasattr(bot,'system_owner_ids') else {uid}
     known={int(r['chat_id']):dict(r) for account in accounts for r in bot.tenant_rules(account).known_chats()}
+    known.update({int(r['chat_id']):dict(r) for r in bot.system_routes().known_chats()})
     # Restore may introduce group files absent from the registry. Include those
     # groups, but never enumerate other tenants' private DBs.
     for path in Path(bot.STORE.root).glob('chat_-*'):
         try:gid=int(path.name[5:])
         except ValueError:continue
         if gid<0 and path.is_dir():known.setdefault(gid,{'chat_id':gid,'title':f'Группа {gid}','chat_type':'historical'})
-    items=sorted((r for r in known.values() if payload.get('_include_inactive') is True or r['chat_type']!='inactive'),key=lambda r:(int(r['chat_id'])>0,str(r['title']).casefold(),int(r['chat_id'])))
+    # Stable ID ordering prevents metadata changes from skipping a page.
+    items=sorted((r for r in known.values() if payload.get('_include_inactive') is True or r['chat_type']!='inactive'),key=lambda r:(int(r['chat_id'])>0,int(r['chat_id'])))
     # Bounded sequential calls, one page per explicit click; do not cache or
     # infer removal from network failures or inaccessible private dialogs.
     batch=items[page*5:(page+1)*5];rows=[]
-    me=bot.TG.call('getMe',timeout=5) if any(int(r['chat_id'])<0 for r in batch) else None
-    if me is not None and (not isinstance(me,dict) or not isinstance(me.get('id'),int)):raise RuntimeError('Не удалось определить бота.')
+    me=None
+    if any(int(r['chat_id'])<0 for r in batch):
+        try:
+            info=bot.TG.call('getMe',timeout=5)
+            if isinstance(info,dict) and type(info.get('id')) is int:me=info
+        except Exception as exc:bot.LOG.warning('CHAT getMe failed type=%s',type(exc).__name__)
     for r in batch:
         cid=int(r['chat_id']);title=str(r['title'])[:160];state='unknown';member='';pin=False
         try:
-            if cid<0:
+            if cid<0 and me is not None:
                 m=bot.TG.call('getChatMember',{'chat_id':cid,'user_id':me['id']},timeout=5)
                 if isinstance(m,dict):
                     member=str(m.get('status',''))
                     if member in ('creator','administrator','member') or (member=='restricted' and m.get('is_member')):state='present'
                     elif member in ('left','kicked','restricted'):state='absent'
                     pin=member=='creator' or (member=='administrator' and bool(m.get('can_pin_messages')))
-            else:
+            elif cid>0:
                 info=bot.TG.call('getChat',{'chat_id':cid},timeout=5)
                 if isinstance(info,dict) and info.get('id')==cid:state='private_known'
         except Exception as exc:
@@ -224,7 +287,20 @@ def audit_known_chats(bot,uid,payload):
             # 429 and network errors are inconclusive.
             msg=str(exc).lower();code=getattr(exc,'code',0)
             if cid<0 and code==403 and ('kicked' in msg or 'not a member' in msg or 'not a participant' in msg):state='absent'
-        rows.append({'id':str(cid),'title':title,'kind':'group' if cid<0 else 'private','chat_type':r.get('chat_type','historical'),'status':state,'member_status':member,'can_pin':pin,'available_in_app':bool(allowed(bot,uid,cid))})
+        kind=r.get('chat_type','historical');registered=False
+        if state=='present':
+            if kind not in ('group','supergroup','channel'):
+                try:
+                    info=bot.TG.call('getChat',{'chat_id':cid},timeout=5)
+                    if info.get('id')==cid and info.get('type') in ('group','supergroup','channel'):
+                        kind=info['type'];title=str(info.get('title') or title)[:160]
+                except Exception:pass
+                if kind not in ('group','supergroup','channel'):
+                    cached=bot.system_routes().catalog_cache.get(cid)
+                    kind=cached[1] if cached and cached[1] in ('group','supergroup','channel') else 'supergroup'
+            confirm_catalog_group(bot,uid,cid,title,kind)
+        registered=bot.system_routes().registered(cid)
+        rows.append({'id':str(cid),'title':title,'kind':'group' if cid<0 else 'private','chat_type':kind,'status':state,'member_status':member,'can_pin':pin,'registered':registered,'available_in_app':bool(allowed(bot,uid,cid))})
     return {'rows':rows,'page':page,'total':len(items),'more':(page+1)*5<len(items)}
 
 
@@ -248,7 +324,7 @@ def reconcile_restore_chats(bot,uid):
                 if row['status']=='unknown':unknown+=1
                 if row['status']!='absent':continue
                 owner=bot.chat_owner(cid)
-                kind=row.get('chat_type');kind=kind if kind in ('group','supergroup') else 'supergroup'
+                kind=row.get('chat_type');kind=kind if kind in ('group','supergroup','channel') else 'supergroup'
                 rules.catalog_seen(cid,row['title'],kind,status='left')
                 rules.suspend(cid)
                 if owner:
@@ -696,7 +772,10 @@ def restore_preview(bot,uid,cid,token,source):
                 files=list(folder.glob('*.sqlite3'));n=0
                 if (folder/'finance.sqlite3').is_file():
                     with closing(restore.ro_sqlite(folder/'finance.sqlite3')) as db:n=db.execute('SELECT COUNT(*) FROM ledger').fetchone()[0]
-                if files:archive_chats.append({'id':folder.name[5:],'title':titles.get(int(folder.name[5:]),'Чат '+folder.name[5:]),'records':n,'modules':sorted(f.stem for f in files),'reminders':(out/'reminders'/f'{folder.name}.json').is_file()})
+                route_count=0
+                if (folder/'forwarding.sqlite3').is_file():
+                    with closing(restore.ro_sqlite(folder/'forwarding.sqlite3')) as db:route_count=db.execute('SELECT COUNT(*) FROM routes WHERE normal_enabled=1 OR finance_enabled=1').fetchone()[0]
+                if files:archive_chats.append({'id':folder.name[5:],'title':titles.get(int(folder.name[5:]),'Чат '+folder.name[5:]),'records':n,'modules':sorted(f.stem for f in files),'reminders':(out/'reminders'/f'{folder.name}.json').is_file(),'active_routes':route_count})
                 records+=n;sqlite_modules+=len(files)
             listed={x['id'] for x in archive_chats}
             for f in sorted((out/'reminders').glob('chat_*.json')):
@@ -942,7 +1021,12 @@ def directive_restore(bot,uid,cid,stage,digest,token,*,selected_only=False,sourc
         def destination(f):return cid if selected_only else int(f.parent.name[5:])
         def target_rel(f):return f'chat_{destination(f)}/{f.name}'
         live_ids={destination(f) for f in modules if (Path(raw.root)/target_rel(f)).is_file()}
-        allowed_routes={int(x['chat_id']) for x in rules.known_chats() if rules.registered(int(x['chat_id']))} if mapped else set()
+        verify_forwarding=selected_only and any(f.stem=='forwarding' for f in modules)
+        allowed_routes={int(x['chat_id']) for x in rules.known_chats() if rules.registered(int(x['chat_id']))} if verify_forwarding else set()
+        if verify_forwarding:
+            phase='verify_routes'
+            allowed_routes=check_restore_route_targets(bot,uid,source_chat,cid,modules,allowed_routes)
+            phase='prepare_local'
         with ExitStack() as stack:
             plans=[]
             for f in modules:
@@ -1002,7 +1086,7 @@ def directive_restore(bot,uid,cid,stage,digest,token,*,selected_only=False,sourc
                     elif module=='forwarding' and t=='settings':
                         sql+=" WHERE key NOT IN ('additional_owner_id','unified_owner_id','google_spreadsheet_id') AND key NOT LIKE 'unified_actor:%' AND key NOT GLOB 'mini_role:*' AND key NOT GLOB 'mini_view:*' AND key NOT IN ('mini_group:message_id','mini_group:pinned_id')"
                     rows=src.execute(sql)
-                    if mapped:
+                    if mapped or (verify_forwarding and t=='routes'):
                         from mini_migration import transform
                         cols=[x[1] for x in db.execute('PRAGMA table_info('+_ident(t)+')')]
                         rows=transform(t,rows,cols,source_chat,cid,allowed_routes,migration_report)
@@ -1076,7 +1160,7 @@ def restore_uploaded_business(bot,uid,cid,token,source):
 
 def _module(bot,cid,uid,action,p):
     # Services with Telegram-specific prompts retain their existing authentic workflow.
-    if cid!=uid:raise PermissionError('Откройте личный чат.')
+    if cid!=uid and not (cid<0 and action in ('forward','forward_set') and bot.forwarding_owner(uid)):raise PermissionError('Откройте личный чат.')
     if action=='native_picker':
         raise ValueError('Подключите группу по ID внутри приложения.')
     if action=='export':
@@ -1130,10 +1214,10 @@ def _module(bot,cid,uid,action,p):
     if action=='forward':
         if not bot.forwarding_owner(uid):raise PermissionError('Нет прав пересылки.')
         rules=bot.system_routes();chats=[{'id':str(x['chat_id']),'title':str(x.get('title') or x['chat_id'])[:160]} for x in rules.known_chats() if rules.registered(int(x['chat_id']))]
-        src=int(p.get('source',uid));dst=int(p.get('target',0))
+        src=int(p.get('source',cid));dst=int(p.get('target',0))
         if src!=dst and dst and rules.registered(src) and rules.registered(dst):route=rules.get_route(src,dst)
         else:route=None
-        return {'chats':chats,'route':route,'bot_messages':rules.get_setting(src,'forward_bot_messages','0')=='1' if rules.registered(src) else False,'primary':is_owner(bot,uid),'additional_owner':rules.get_setting(bot.OWNER_ID,'additional_owner_id','0') if is_owner(bot,uid) else None}
+        return {'chats':chats,'route':route,'bot_messages':rules.get_setting(src,'forward_bot_messages','0')=='1' if rules.registered(src) else False,'primary':cid==uid and is_owner(bot,uid),'additional_owner':rules.get_setting(bot.OWNER_ID,'additional_owner_id','0') if is_owner(bot,uid) else None}
     if action=='forward_owner_set':
         if not is_owner(bot,uid) or not uid:raise PermissionError('Только системный владелец.')
         old=p.get('expected');new=p.get('owner')
@@ -1520,7 +1604,7 @@ async def dispatch(bot,request,heavy=None):
     except Exception as exc:
         context=getattr(exc,'restore_context',None)
         if context:
-            labels={'verify_archive':'Проверка ZIP','prepare_reminders':'Подготовка напоминаний','reminder_preflight':'Проверка сервера напоминаний','prepare_local':'Проверка схемы SQLite','backup_destination':'Резервная копия назначения','replace_local':'Замена строк SQLite','commit_local':'Запись модулей','after_commit':'Действия после записи'}
+            labels={'verify_archive':'Проверка ZIP','prepare_reminders':'Подготовка напоминаний','reminder_preflight':'Проверка сервера напоминаний','verify_routes':'Проверка получателей пересылки','prepare_local':'Проверка схемы SQLite','backup_destination':'Резервная копия назначения','replace_local':'Замена строк SQLite','commit_local':'Запись модулей','after_commit':'Действия после записи'}
             phase=labels.get(context['phase'],context['phase'])
             if context['module']:phase+=' / '+context['module']
             reason=str(exc)[:180] if isinstance(exc,(ValueError,RuntimeError,PermissionError)) else type(exc).__name__

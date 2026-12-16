@@ -219,24 +219,27 @@ class ForwardStore:
         after Telegram verifies the bot is in it).
         """
         cid=int(cid)
-        if kind not in ('private','group','supergroup'):return False
+        if kind not in ('private','group','supergroup','channel'):return False
         title=str(title or f'Чат {cid}')[:110]
         status='left' if status=='left' else 'seen'
         value=(title,kind,status)
         if self.catalog_cache.get(cid)==value:return False
         with self.connection(self.owner_id) as db:
             old=db.execute('SELECT title,chat_type,status FROM catalog_chats WHERE chat_id=?',(cid,)).fetchone()
-            if old and tuple(old)==value:
+            # A bot-presence update cannot undo an administrator-rights suspension.
+            suspended=db.execute('SELECT reason FROM disabled_chats WHERE chat_id=?',(cid,)).fetchone() if status=='seen' and cid in self._disabled() else None
+            keep_suspended=bool(suspended and suspended[0]=='owner_not_admin')
+            if old and tuple(old)==value and (not suspended or keep_suspended):
                 self.catalog_cache[cid]=value
                 return False
-            if status=='seen':
+            if status=='seen' and not keep_suspended:
                 db.execute('DELETE FROM disabled_chats WHERE chat_id=?',(cid,))
             db.execute("INSERT INTO catalog_chats(chat_id,title,chat_type,status) "
                "VALUES(?,?,?,?) ON CONFLICT(chat_id) DO UPDATE SET "
                "title=excluded.title,chat_type=excluded.chat_type,status=excluded.status, "
                "updated_at=CURRENT_TIMESTAMP",(cid,title,kind,status))
         self.catalog_cache[cid]=value
-        if status=='seen':self._disabled().discard(cid)
+        if status=='seen' and not keep_suspended:self._disabled().discard(cid)
         self._unregistered_cache.discard(cid)
         return True
 
@@ -332,6 +335,7 @@ class ForwardStore:
             db.execute('INSERT OR REPLACE INTO disabled_chats(chat_id,reason) VALUES(?,?)',
                 (cid,str(reason)[:60]))
         self._disabled().add(cid)
+        self.catalog_cache.pop(cid,None)
         self.known_cache.pop(cid,None)
         self._unregistered_cache.add(cid)
 
