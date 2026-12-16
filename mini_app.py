@@ -77,7 +77,7 @@ def allowed(bot,uid,cid):
 READ_ACTIONS=frozenset(('day','month','articles','category_detail','reserve','settings','form_begin','mini_view_set','calendar_days'))
 OP_ACTIONS=frozenset(('create','parse_text'))
 ACCOUNT_ACTIONS=frozenset(('edit','delete_preview','delete','assign','category_save','category_delete','reserve_enabled','reserve_save','reserve_delete','telegram_edit'))
-ADMIN_ACTIONS=frozenset(('finance_mode','telegram_currency','timer','currency_mode','role_list','role_set','currency_add','currency_remove','group_entry_get','group_entry_set','group_entry_publish'))
+ADMIN_ACTIONS=frozenset(('finance_mode','telegram_currency','timer','currency_mode','role_list','role_set','role_pick_begin','currency_add','currency_remove','group_entry_get','group_entry_set','group_entry_publish'))
 
 def authorize_action(role,action,p):
     if role=='owner':return
@@ -130,14 +130,81 @@ def save_view_settings(bot,uid,cid,p):
     return {'notice':'Настройка Mini App сохранена.','appearance':view_settings(bot,uid,cid)}
 
 
+# Short-lived selection metadata only; no access grant and no business-state lock.
+from render_memory import Cache
+_MEMBER_PICK=Cache(512)
+
+
+def member_pick_key(bot,uid):
+    return (str(bot.STORE.root),int(uid))
+
+
+def begin_member_pick(bot,uid,cid):
+    key=member_pick_key(bot,uid)
+    request_id=secrets.randbelow(2**31-1)+1
+    pending={'chat':cid,'request_id':request_id,'expires':time.monotonic()+600,'selected':None}
+    _MEMBER_PICK[key]=pending
+    keyboard={'keyboard':[[{'text':'Выбрать пользователя Telegram','request_users':{'request_id':request_id,'user_is_bot':False,'max_quantity':1,'request_name':True,'request_username':True}}]],'resize_keyboard':True,'one_time_keyboard':True}
+    try:
+        result=bot.TG.call('sendMessage',{'chat_id':uid,'text':'Выберите участника группы '+str(cid)+'. Затем вернитесь в права этой группы в Mini_app и обновите список. Роль назначается только после вашего подтверждения.','reply_markup':keyboard},timeout=8)
+        if not isinstance(result,dict) or not result.get('message_id'):raise ValueError('send failed')
+    except Exception:
+        if _MEMBER_PICK.get(key) is pending:_MEMBER_PICK.pop(key,None)
+        raise ValueError('Не удалось отправить выбор. Откройте личный чат с ботом и нажмите /start, затем повторите.') from None
+    name=bot._bot_username()
+    return {'notice':'Кнопка выбора отправлена в личный чат с ботом.','bot_url':'https://t.me/'+name if name else '', 'expires_in':600}
+
+
+def receive_member_pick(bot,msg):
+    """Handle Telegram service updates before finance/forwarding; verification is in role_list."""
+    chat=msg.get('chat') or {};sender=msg.get('from') or {};uid=sender.get('id')
+    shared=msg.get('users_shared')
+    if not isinstance(shared,dict) or chat.get('type')!='private' or type(uid) is not int or uid<=0 or chat.get('id')!=uid or sender.get('is_bot'):return
+    key=member_pick_key(bot,uid);pending=_MEMBER_PICK.get(key)
+    if not pending or pending['expires']<time.monotonic() or pending['request_id']!=shared.get('request_id') or pending['selected'] is not None:return
+    users=shared.get('users')
+    if not isinstance(users,list) or len(users)!=1 or not isinstance(users[0],dict):return
+    target=users[0].get('user_id')
+    if type(target) is not int or not 0<target<2**52:return
+    _MEMBER_PICK[key]={**pending,'selected':target}
+    address=url(bot)
+    markup={'keyboard':[[{'text':OPEN_LABEL,'web_app':{'url':address}}]],'resize_keyboard':True,'is_persistent':True} if address else {'remove_keyboard':True}
+    bot.deferred_call('sendMessage',{'chat_id':uid,'text':'Пользователь выбран. Вернитесь в Mini_app, выберите группу '+str(pending['chat'])+' и обновите список участников. Членство будет проверено до назначения прав.','reply_markup':markup})
+
+
+def finish_member_pick(bot,uid,cid,rules):
+    from tenant_auth import remember_group_member
+    key=member_pick_key(bot,uid);pending=_MEMBER_PICK.get(key)
+    if not pending or pending['chat']!=cid:return {'state':'idle'}
+    if pending['expires']<time.monotonic():
+        if _MEMBER_PICK.get(key) is pending:_MEMBER_PICK.pop(key,None)
+        return {'state':'expired'}
+    target=pending['selected']
+    if target is None:return {'state':'waiting'}
+    try:m=bot.TG.call('getChatMember',{'chat_id':cid,'user_id':target},timeout=8)
+    except Exception:return {'state':'retry','notice':'Не удалось проверить членство. Обновите список ещё раз.'}
+    if _MEMBER_PICK.get(key) is not pending:return {'state':'waiting'}
+    if access_role(bot,uid,cid) not in ('owner','admin'):raise PermissionError('Права изменились.')
+    user=m.get('user') or {} if isinstance(m,dict) else {}
+    active=isinstance(m,dict) and (m.get('status') in ('creator','administrator','member') or (m.get('status')=='restricted' and m.get('is_member')))
+    if not active or user.get('id')!=target or user.get('is_bot'):
+        _MEMBER_PICK.pop(key,None)
+        return {'state':'rejected','notice':'Выбранный пользователь не подтверждён как участник этой группы.'}
+    if remember_group_member(rules,cid,user):bot.MEGA.mark_dirty()
+    _MEMBER_PICK.pop(key,None)
+    return {'state':'selected','id':str(target),'notice':'Членство подтверждено. Выберите роль и сохраните.'}
+
+
 def role_api(bot,uid,cid,p,role):
     from tenant_auth import GROUP_ROLES,group_roles,set_group_role,group_members,remember_group_member
     if cid>=0 or role not in ('owner','admin'):raise PermissionError('Только управляющий группы.')
     directory=bot.tenant_directory();rules=bot.chat_rules(cid)
     if not rules or not rules.registered(cid):raise PermissionError('Группа не подключена.')
     owner=directory.owner(cid) or bot.OWNER_ID
+    if p['action']=='role_pick_begin':return begin_member_pick(bot,uid,cid)
     if p['action']=='role_list':
-        admins_ok=False
+        selection=finish_member_pick(bot,uid,cid,rules)
+        admins_ok=False;total=None
         if p.get('refresh_members',True):
             try:
                 admins=bot.TG.call('getChatAdministrators',{'chat_id':cid},timeout=5)
@@ -146,9 +213,13 @@ def role_api(bot,uid,cid,p,role):
                         if isinstance(m,dict) and remember_group_member(rules,cid,m.get('user') or {}):bot.MEGA.mark_dirty()
                     admins_ok=True
             except Exception:pass
+            try:
+                count=bot.TG.call('getChatMemberCount',{'chat_id':cid},timeout=5)
+                if type(count) is int and count>=0:total=count
+            except Exception:pass
         granted=group_roles(directory,cid);known=group_members(directory,cid)
         candidates=[{'id':str(k),'title':v} for k,v in known.items() if k not in (uid,owner) and not bot.system_owner(k) and k not in granted]
-        return {'owner':str(owner),'members':[{'id':str(k),'role':v,'title':known.get(k,str(k))} for k,v in sorted(granted.items())], 'candidates':candidates,'admins_refreshed':admins_ok,'can_grant_admin':role=='owner'}
+        return {'owner':str(owner),'members':[{'id':str(k),'role':v,'title':known.get(k,str(k))} for k,v in sorted(granted.items())], 'candidates':candidates,'known_count':len(known),'total_count':total,'granted_count':len(granted),'selection':selection,'admins_refreshed':admins_ok,'can_grant_admin':role=='owner'}
     target=p.get('user_id');new=p.get('role');expected=p.get('expected','')
     if not isinstance(target,str) or not re.fullmatch('[1-9][0-9]{0,15}',target) or int(target)>=2**52 or new not in GROUP_ROLES|{''} or expected not in GROUP_ROLES|{''}:raise ValueError('Неверный Telegram ID или роль.')
     target=int(target)
@@ -431,7 +502,7 @@ def _data(bot,uid,payload,verified_start=""):
             ok=mini_group.publish(bot,cid,manual=(key=='pin' and value))
         else:ok=True
         return {'integration':cfg,'notice':'Настройка сохранена.' if ok else 'Настройка сохранена; кнопку не удалось обновить. Проверьте права бота.'}
-    if action in ('role_list','role_set'):return role_api(bot,uid,cid,payload,role)
+    if action in ('role_list','role_set','role_pick_begin'):return role_api(bot,uid,cid,payload,role)
     if action=='mini_view_set':return save_view_settings(bot,uid,cid,payload)
     if action=='calendar_days':
         month=payload.get('month');currency=payload.get('currency')
@@ -1653,7 +1724,7 @@ async def dispatch(bot,request,heavy=None):
                 with bot.RESTORE_MUTEX:_UPLOAD_CHECKS.discard(upload_key)
         if request.content_type!='application/json' or request.content_length is None or not 0<request.content_length<=16384:raise ValueError('Некорректный запрос')
         payload=await request.json()
-        slow=isinstance(payload,dict) and payload.get('action') in ('chat_audit','chat_reconcile','role_list','group_attach','export','restore_apply','restore_prepare','restore_direct','restore_direct_selected','legacy_restore_apply','google_report','google_check','google_period','google_repair')
+        slow=isinstance(payload,dict) and payload.get('action') in ('chat_audit','chat_reconcile','role_list','role_pick_begin','group_attach','export','restore_apply','restore_prepare','restore_direct','restore_direct_selected','legacy_restore_apply','google_report','google_check','google_period','google_repair')
         result=await (heavy.run(data,bot,uid,payload,verified_start) if heavy and slow else asyncio.to_thread(data,bot,uid,payload,verified_start))
         return web.json_response(result,headers=headers)
     except Exception as exc:
