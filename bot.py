@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mini_app 2.7.105 — independent Mini App edition."""
+"""Mini_app 2.7.106 — independent Mini App edition."""
 import asyncio
 import csv
 import hashlib
@@ -316,8 +316,21 @@ def tenant_rules(uid):
 def chat_owner(cid):
     return tenant_directory().owner(cid)
 
+def system_group_access(cid):
+    """Active confirmed group, never another user's private chat or a channel."""
+    if not OWNER_ID or int(cid)>=0:return False
+    rules=system_routes();cid=int(cid)
+    if cid in rules._disabled():return False
+    entry=rules.catalog_cache.get(cid)
+    if entry is None:
+        rules.catalog_status(cid);entry=rules.catalog_cache.get(cid)
+    return bool(entry and entry[1] in ('group','supergroup') and entry[2]=='seen')
+
+
 def chat_rules(cid,*,owner=...):
-    if owner is ...:owner=chat_owner(cid)
+    if owner is ...:
+        owner=chat_owner(cid)
+        if system_group_access(cid) and (not owner or not tenant_rules(owner).registered(cid)):return system_routes()
     return tenant_rules(owner) if owner else None
 
 def tenant_engine(uid):
@@ -496,6 +509,7 @@ def tenant_mega_view(uid):
 def can_manage(cid,uid,chat_type='private'):
     cid,uid=int(cid),int(uid)
     if chat_type=='private':return cid==uid
+    if system_owner(uid) and system_group_access(cid):return True
     owner=chat_owner(cid)
     return same_owner_domain(owner,uid) and tenant_rules(owner).registered(cid)
 
@@ -2735,7 +2749,7 @@ def _user_can_process(cid,uid,chat_type):
     if chat_type=='private':return int(cid)==int(uid)
     if chat_type not in ('group','supergroup'):return False
     controlling=chat_owner(cid)
-    return controlling is not None and tenant_rules(controlling).registered(cid)
+    return system_group_access(cid) or (controlling is not None and tenant_rules(controlling).registered(cid))
 
 
 def _finance_change(cid,old,tx=None,delete=False,expected_revision=None,new_day=None):
@@ -3432,10 +3446,14 @@ def handle_account_membership(event):
     cid=chat.get('id')
     if cid is None or chat.get('type') not in ('group','supergroup'):return False
     controlling=chat_owner(int(cid))
-    if not controlling:return False
-    target=(event.get('new_chat_member') or {}).get('user') or {}
-    target_id=int(target.get('id') or 0)
-    status=(event.get('new_chat_member') or {}).get('status')
+    member=event.get('new_chat_member') or {};target=member.get('user') or {}
+    target_id=int(target.get('id') or 0);status=member.get('status')
+    active=status in ('creator','administrator','member') or (status=='restricted' and member.get('is_member'))
+    from tenant_auth import remember_group_member
+    if OWNER_ID and remember_group_member(system_routes(),cid,target,active=active):MEGA.mark_dirty()
+    if not controlling:
+        if not system_group_access(cid):return False
+        controlling=OWNER_ID
     if target_id!=controlling:
         if status in ('left','kicked') or (status=='restricted' and not (event.get('new_chat_member') or {}).get('is_member')):
             from tenant_auth import group_role,set_group_role
@@ -3444,6 +3462,7 @@ def handle_account_membership(event):
         return False
     rules=tenant_rules(controlling)
     if status not in ('creator','administrator'):
+        if system_owner(controlling) and system_group_access(cid):return True
         if rules.suspend(cid,'owner_not_admin'):
             MEGA.mark_dirty()
     else:
@@ -3589,6 +3608,13 @@ def _mini_telegram_input(msg):
             # A confirmed Telegram administrator can connect an unclaimed group.
             if owner is None and OWNER_ID:_background_group_claim(cid,uid if human and system_owner(uid) else OWNER_ID,chat)
             elif owner and not tenant_rules(owner).legacy_registered(cid) and cid not in system_routes()._disabled():_background_group_claim(cid,owner,chat,force=True)
+    if kind in ('group','supergroup') and OWNER_ID:
+        from tenant_auth import remember_group_member
+        people=([sender] if human else [])+list(msg.get('new_chat_members') or [])
+        for person in people:
+            if remember_group_member(system_routes(),cid,person):MEGA.mark_dirty()
+        departed=msg.get('left_chat_member')
+        if departed:handle_account_membership({'chat':chat,'new_chat_member':{'user':departed,'status':'left'}})
     if kind in ('group','supergroup') and msg.get('new_chat_title'):
         rules=chat_rules(cid)
         if rules and rules.registered(cid):
@@ -3751,7 +3777,7 @@ def _boot_diagnostic(update):
         text=render_memory.view(MEGA.transport,cache_counts={"Панели чатов":len(PANEL_UI.states),"Контексты владельцев":len(_TENANT_CONTEXTS),"Сессии Google":len(google_auto.SESSIONS)+len(google_auto.ALL_SESSIONS)+len(google_technical.SESSIONS),"Кэш папок MEGA":len(MEGA.browser_cache)})
     else:
         client=MEGA._rc.status() if MEGA._rc and MEGA.transport=='megacmd' else {}
-        text=(f'⏳ <b>Mini_app 2.7.105 — восстановление</b>\nТранспорт: {escape(MEGA.transport)}\n'
+        text=(f'⏳ <b>Mini_app 2.7.106 — восстановление</b>\nТранспорт: {escape(MEGA.transport)}\n'
               f'Состояние: {escape(str(status["state"]))}\nЭтап MEGAcmd: {escape(str(client.get("stage","—")))}\n'
               f'Время этапа: {client.get("stage_elapsed_s",0)} с\nПопыток входа: {client.get("login_attempts",0)}\n'
               f'Причина: {escape(str(status["reason"] or "—"))}\nФинансовые изменения пока не принимаются.\n'
@@ -3771,7 +3797,7 @@ class Handler(BaseHTTPRequestHandler):
     def _health(self,with_body):
         if self.path not in {'/health','/','/keepalive'}:
             self.send_error(404);return
-        body=json.dumps({'ok':True,'service':'pereprava-finance','version':'2.7.105','edition':BUILD_NAME,
+        body=json.dumps({'ok':True,'service':'pereprava-finance','version':'2.7.106','edition':BUILD_NAME,
                          'callback_performance':fast_engine.callback_stats(),'google_performance':google_menu.gs.latency_stats(),'restore_ready':BOOT_READY.is_set(),'mega_ready':bool(MEGA.enabled and BOOT_RECOVERY_STATUS['state']=='ready' and MEGA._worker and MEGA._worker.is_alive()),'mega_last_confirmed':int(max(MEGA.last_critical_ok,MEGA.last_full_uploaded)),'mega_last_error':bool(MEGA.last_snapshot_error or MEGA.setup_problem),'mega_restore_snapshot_pending':bool(MEGA.pending_restore()),'mega_setup_problem':MEGA.setup_problem,'recovery_state':BOOT_RECOVERY_STATUS['state'],
                          'recovery_attempt':BOOT_RECOVERY_STATUS['attempt'],'recovery_reason':BOOT_RECOVERY_STATUS['reason'],
                          'recovery_retry_seconds':BOOT_RECOVERY_STATUS['retry_seconds'],
@@ -3839,7 +3865,7 @@ def notify_owner_ready_once():
     now=datetime.now(TZ).strftime('%Y-%m-%d %H:%M:%S %Z')
     commit=escape((os.getenv('RENDER_GIT_COMMIT') or '').strip()[:12] or '—')
     notice=(f'✅ <b>Бот запущен</b>\n'
-            f'🤖 {BUILD_NAME} · Mini_app 2.7.105\n'
+            f'🤖 {BUILD_NAME} · Mini_app 2.7.106\n'
             f'🧩 Интерфейс: {EDITION_DESCRIPTION}\n'
             f'🌐 Webhook: зарегистрирован\n'
             f'🕒 Старт: {now}\n'

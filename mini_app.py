@@ -63,6 +63,8 @@ def access_role(bot,uid,cid):
     if base_manager(bot,uid,cid):return 'owner'
     if cid>=0 or not hasattr(bot,'tenant_directory'):return None
     from tenant_auth import group_role
+    controlling=bot.chat_owner(cid)
+    if controlling and not bot.tenant_rules(controlling).registered(cid):return None
     rules=bot.chat_rules(cid)
     if not rules or not rules.registered(cid):return None
     return group_role(bot.tenant_directory(),cid,uid)
@@ -129,12 +131,24 @@ def save_view_settings(bot,uid,cid,p):
 
 
 def role_api(bot,uid,cid,p,role):
-    from tenant_auth import GROUP_ROLES,group_roles,set_group_role
+    from tenant_auth import GROUP_ROLES,group_roles,set_group_role,group_members,remember_group_member
     if cid>=0 or role not in ('owner','admin'):raise PermissionError('Только управляющий группы.')
     directory=bot.tenant_directory();rules=bot.chat_rules(cid)
     if not rules or not rules.registered(cid):raise PermissionError('Группа не подключена.')
-    owner=directory.owner(cid)
-    if p['action']=='role_list':return {'owner':str(owner),'members':[{'id':str(k),'role':v} for k,v in sorted(group_roles(directory,cid).items())],'can_grant_admin':role=='owner'}
+    owner=directory.owner(cid) or bot.OWNER_ID
+    if p['action']=='role_list':
+        admins_ok=False
+        if p.get('refresh_members',True):
+            try:
+                admins=bot.TG.call('getChatAdministrators',{'chat_id':cid},timeout=5)
+                if isinstance(admins,list):
+                    for m in admins:
+                        if isinstance(m,dict) and remember_group_member(rules,cid,m.get('user') or {}):bot.MEGA.mark_dirty()
+                    admins_ok=True
+            except Exception:pass
+        granted=group_roles(directory,cid);known=group_members(directory,cid)
+        candidates=[{'id':str(k),'title':v} for k,v in known.items() if k not in (uid,owner) and not bot.system_owner(k) and k not in granted]
+        return {'owner':str(owner),'members':[{'id':str(k),'role':v,'title':known.get(k,str(k))} for k,v in sorted(granted.items())], 'candidates':candidates,'admins_refreshed':admins_ok,'can_grant_admin':role=='owner'}
     target=p.get('user_id');new=p.get('role');expected=p.get('expected','')
     if not isinstance(target,str) or not re.fullmatch('[1-9][0-9]{0,15}',target) or int(target)>=2**52 or new not in GROUP_ROLES|{''} or expected not in GROUP_ROLES|{''}:raise ValueError('Неверный Telegram ID или роль.')
     target=int(target)
@@ -144,10 +158,11 @@ def role_api(bot,uid,cid,p,role):
     if role!='owner' and ('admin' in (old,new)):raise PermissionError('Администраторов назначает владелец группы.')
     if new:
         m=bot.TG.call('getChatMember',{'chat_id':cid,'user_id':target},timeout=8)
-        if not isinstance(m,dict) or (m.get('user') or {}).get('is_bot') or not (m.get('status') in ('creator','administrator','member') or (m.get('status')=='restricted' and m.get('is_member'))):raise ValueError('Пользователь должен состоять в группе.')
+        if not isinstance(m,dict) or (m.get('user') or {}).get('id')!=target or (m.get('user') or {}).get('is_bot') or not (m.get('status') in ('creator','administrator','member') or (m.get('status')=='restricted' and m.get('is_member'))):raise ValueError('Пользователь должен состоять в группе.')
     # Recheck after the remote call; permission changes take effect on next request.
     if access_role(bot,uid,cid)!=role or group_roles(directory,cid).get(target,'')!=old:raise PermissionError('Права изменились. Обновите список.')
     set_group_role(rules,cid,target,new,expected=old,actor=uid if role=='admin' else None);bot.MEGA.mark_dirty()
+    if new:remember_group_member(rules,cid,m.get('user') or {})
     return {'notice':'Доступ сохранён.' if new else 'Доступ отозван.'}
 
 
@@ -195,6 +210,10 @@ def confirm_catalog_group(bot,uid,cid,title,kind):
     changed=rules.catalog_seen(cid,title,kind)
     if kind!='channel':
         owner=bot.chat_owner(cid)
+        # Positive bot membership permits the configured system owner to manage the bot's group.
+        # A former Telegram-admin suspension of a system-owned group is not a bot departure.
+        if cid in rules._disabled() and (owner is None or bot.system_owner(owner)):
+            changed=rules.remember(cid,title,kind) or changed
         account=owner if owner is not None else uid
         # The system catalogue is global; a finance cabinet still needs its
         # own verified administrator and must never steal another tenant.
@@ -306,7 +325,7 @@ def audit_known_chats(bot,uid,payload):
                     kind=cached[1] if cached and cached[1] in ('group','supergroup','channel') else 'supergroup'
             confirm_catalog_group(bot,uid,cid,title,kind)
         registered=bot.system_routes().registered(cid)
-        rows.append({'id':str(cid),'title':title,'kind':'group' if cid<0 else 'private','chat_type':kind,'status':state,'member_status':member,'can_pin':pin,'registered':registered,'available_in_app':bool(allowed(bot,uid,cid))})
+        rows.append({'id':str(cid),'title':title,'kind':'group' if cid<0 else 'private','chat_type':kind,'status':state,'member_status':member,'can_pin':pin,'registered':registered,'available_in_app':bool(cid<0 and kind!='channel' and allowed(bot,uid,cid))})
     return {'rows':rows,'page':page,'total':len(items),'more':(page+1)*5<len(items)}
 
 
@@ -423,8 +442,17 @@ def _data(bot,uid,payload,verified_start=""):
         if cid!=uid:raise PermissionError('Откройте личный чат.')
         group=payload.get('group_id')
         if not isinstance(group,str) or not re.fullmatch(r'-[0-9]{5,19}',group):raise ValueError('Введите ID группы.')
-        if not bot._user_attach_group_from_private(uid,group):raise ValueError('Не удалось подключить группу. Проверьте ID и права администратора.')
-        return {'notice':'Группа подключена.','reload':True}
+        if is_owner(bot,uid):
+            # Explicit discovery of a chat not yet seen by the bot. Verify bot membership, not owner's Telegram role.
+            gid=int(group)
+            me=bot.TG.call('getMe',timeout=5)
+            m=bot.TG.call('getChatMember',{'chat_id':gid,'user_id':int(me['id'])},timeout=5)
+            if not (m.get('status') in ('creator','administrator','member') or (m.get('status')=='restricted' and m.get('is_member'))):raise ValueError('Бот не состоит в этом чате.')
+            info=bot.TG.call('getChat',{'chat_id':gid},timeout=5)
+            if info.get('id')!=gid or info.get('type') not in ('group','supergroup','channel'):raise ValueError('Не удалось подтвердить чат Telegram.')
+            confirm_catalog_group(bot,uid,gid,info.get('title') or str(gid),info['type'])
+        elif not bot._user_attach_group_from_private(uid,group):raise ValueError('Не удалось подключить группу. Проверьте ID и права администратора.')
+        return {'notice':'Чат подключён.','reload':True}
     if action=='diagnostics':
         if cid!=uid or not is_owner(bot,uid):raise PermissionError('Только владелец.')
         import mini_diag
@@ -1092,7 +1120,7 @@ def directive_restore(bot,uid,cid,stage,digest,token,*,selected_only=False,sourc
                 # original archived tenant ID (never remapped to the importer).
                 keep={}
                 if module=='forwarding' and not selected_only:
-                    keep=dict(db.execute("SELECT key,value FROM settings WHERE key IN ('additional_owner_id','unified_owner_id','tenant_owner_id','google_spreadsheet_id') OR key LIKE 'unified_actor:%' OR key GLOB 'mini_role:*' OR key GLOB 'mini_view:*' OR key IN ('mini_group:message_id','mini_group:pinned_id')"))
+                    keep=dict(db.execute("SELECT key,value FROM settings WHERE key IN ('additional_owner_id','unified_owner_id','tenant_owner_id','google_spreadsheet_id') OR key LIKE 'unified_actor:%' OR key GLOB 'mini_role:*' OR key GLOB 'mini_member:*' OR key GLOB 'mini_view:*' OR key IN ('mini_group:message_id','mini_group:pinned_id')"))
                 for t in reversed(order):
                     if selected_only and module=='forwarding' and t=='settings':
                         db.execute("DELETE FROM settings WHERE key IN ('finance_mode','forward_bot_messages')")
@@ -1103,7 +1131,7 @@ def directive_restore(bot,uid,cid,stage,digest,token,*,selected_only=False,sourc
                     if selected_only and module=='forwarding' and t=='settings':
                         sql+=" WHERE key IN ('finance_mode','forward_bot_messages')"
                     elif module=='forwarding' and t=='settings':
-                        sql+=" WHERE key NOT IN ('additional_owner_id','unified_owner_id','google_spreadsheet_id') AND key NOT LIKE 'unified_actor:%' AND key NOT GLOB 'mini_role:*' AND key NOT GLOB 'mini_view:*' AND key NOT IN ('mini_group:message_id','mini_group:pinned_id')"
+                        sql+=" WHERE key NOT IN ('additional_owner_id','unified_owner_id','google_spreadsheet_id') AND key NOT LIKE 'unified_actor:%' AND key NOT GLOB 'mini_role:*' AND key NOT GLOB 'mini_member:*' AND key NOT GLOB 'mini_view:*' AND key NOT IN ('mini_group:message_id','mini_group:pinned_id')"
                     rows=src.execute(sql)
                     if mapped or (verify_forwarding and t=='routes'):
                         from mini_migration import transform
@@ -1625,7 +1653,7 @@ async def dispatch(bot,request,heavy=None):
                 with bot.RESTORE_MUTEX:_UPLOAD_CHECKS.discard(upload_key)
         if request.content_type!='application/json' or request.content_length is None or not 0<request.content_length<=16384:raise ValueError('Некорректный запрос')
         payload=await request.json()
-        slow=isinstance(payload,dict) and payload.get('action') in ('chat_audit','chat_reconcile','export','restore_apply','restore_prepare','restore_direct','restore_direct_selected','legacy_restore_apply','google_report','google_check','google_period','google_repair')
+        slow=isinstance(payload,dict) and payload.get('action') in ('chat_audit','chat_reconcile','role_list','group_attach','export','restore_apply','restore_prepare','restore_direct','restore_direct_selected','legacy_restore_apply','google_report','google_check','google_period','google_repair')
         result=await (heavy.run(data,bot,uid,payload,verified_start) if heavy and slow else asyncio.to_thread(data,bot,uid,payload,verified_start))
         return web.json_response(result,headers=headers)
     except Exception as exc:

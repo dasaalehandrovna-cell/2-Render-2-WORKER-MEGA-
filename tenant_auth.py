@@ -108,3 +108,38 @@ def set_group_role(rules,cid,uid,role,*,expected=None,actor=None):
             if (row[0] if row else '')!=expected:raise ValueError('Права изменились. Обновите список.')
         if role:db.execute('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(key,role))
         else:db.execute('DELETE FROM settings WHERE key=?',(key,))
+
+
+# Member discovery is local to a group. Cache unchanged names on the FAST path.
+from render_memory import Cache
+_MEMBER_CACHE=Cache(2048)
+MEMBER_PREFIX='mini_member:'
+
+
+def remember_group_member(rules,cid,user,*,active=True):
+    uid=user.get('id') if isinstance(user,dict) else None
+    if int(cid)>=0 or type(uid) is not int or not 0<uid<2**52 or user.get('is_bot'):return False
+    name=' '.join(str(user.get(k) or '') for k in ('first_name','last_name')).strip()
+    username=str(user.get('username') or '')
+    title=(name+(' · @'+username if username else '')).strip(' ·') or str(uid)
+    value=title[:160] if active else ''
+    key=(str(rules.root),int(cid),uid)
+    if _MEMBER_CACHE.get(key)==value:return False
+    try:
+        with rules.connection(cid) as db:
+            if active:
+                changed=db.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value!=excluded.value",(MEMBER_PREFIX+str(uid),value)).rowcount
+            else:
+                changed=db.execute('DELETE FROM settings WHERE key=?',(MEMBER_PREFIX+str(uid),)).rowcount
+    except (OSError,sqlite3.Error):
+        # Optional contact metadata must never reject a finance/forwarding input.
+        return False
+    _MEMBER_CACHE[key]=value
+    return bool(changed)
+
+
+def group_members(directory,cid):
+    path=directory._file(cid)
+    if not path.is_file():return {}
+    with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True,timeout=1)) as db:
+        return {int(k[len(MEMBER_PREFIX):]):v for k,v in db.execute("SELECT key,value FROM settings WHERE key GLOB 'mini_member:*' ORDER BY value COLLATE NOCASE,key LIMIT 1000") if k[len(MEMBER_PREFIX):].isdigit()}

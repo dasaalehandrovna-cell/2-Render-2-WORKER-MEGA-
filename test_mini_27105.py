@@ -50,8 +50,8 @@ def test_catalog_only_bound_group_reconciles_and_all_lists(local,monkeypatch):
     assert G in {x['id'] for x in reminder_bridge.target_scope(bot,U,U)}
     outsider=U+25;bot.tenant_rules(outsider).remember(outsider,'outside','private')
     assert str(G) not in {x['id'] for x in api(outsider,'chats',outsider)['chats']}
-    r.suspend(G,'owner_not_admin');api(U,'chat_audit',U);assert not mini_app.allowed(bot,U,G)
-    assert G not in {x['id'] for x in reminder_bridge.target_scope(bot,U,U)}
+    r.suspend(G,'owner_not_admin');api(U,'chat_audit',U);assert mini_app.allowed(bot,U,G)
+    assert G in {x['id'] for x in reminder_bridge.target_scope(bot,U,U)}
 
 
 def test_returned_archived_group_and_roles(local,monkeypatch):

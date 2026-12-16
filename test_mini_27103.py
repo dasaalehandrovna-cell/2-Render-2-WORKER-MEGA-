@@ -29,12 +29,12 @@ def test_positive_audit_claims_only_admin_and_reactivates(local,monkeypatch):
     assert {str(G),str(D)}<={r['id'] for r in api(U,'chats',U)['chats']}
     assert api(U,'chat_archive',U)['rows']==[]
     assert s.transaction_by_key(G,'historic')
-    # Bot membership alone does not grant financial rights to an unprivileged owner.
+    # A configured system owner manages confirmed groups without transferring tenant ownership.
     new=-1007654;rules.catalog_seen(new,'New','supergroup');monkeypatch.setattr(bot,'TG',telegram(admin=False))
     result=api(U,'chat_audit',U);row=next(x for x in result['rows'] if x['id']==str(new))
-    assert row['registered'] and not row['available_in_app'] and bot.chat_owner(new) is None
+    assert row['registered'] and row['available_in_app'] and bot.chat_owner(new) is None
     rules.suspend(G,'owner_not_admin');api(U,'chat_audit',U)
-    assert not mini_app.allowed(bot,U,G)
+    assert mini_app.allowed(bot,U,G)
 
 
 def test_incoming_chat_is_catalogued_and_owner_can_route(local,monkeypatch):
