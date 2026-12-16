@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mini_app 2.7.104 — independent Mini App edition."""
+"""Mini_app 2.7.105 — independent Mini App edition."""
 import asyncio
 import csv
 import hashlib
@@ -3213,7 +3213,8 @@ def handle_edited_message(msg):
         if inactive and inactive!=active and raw._file(inactive).is_file() and raw.message_transactions(inactive,key):
             # Mode switch is not an instruction to move or duplicate old entries.
             if not raw._file(active).is_file() or not raw.message_transactions(active,key):return
-    can_finance=bool(human and _user_can_process(cid,int(uid),kind))
+    input_rules,finance_reason=telegram_finance_policy(cid,uid,kind,msg,human)
+    can_finance=input_rules is not None
     text=(msg.get('text') or msg.get('caption') or '').strip()
     if _edit_body_header_present(text) or re.search(r'(?m)^✏️UID:',text):return
     if not _telegram_relay_payload(msg) and (_routing_control(text) or text in OWNER_SCOPE_BUTTONS):return
@@ -3232,19 +3233,16 @@ def handle_edited_message(msg):
          if existing else parse_message_finance(cid,text))
     day=finance_day(msg)
     # Local finance must honor finance mode and participant group policy.
-    rules=chat_rules(cid)
+    rules=input_rules
     if rules is None or not rules.registered(cid):return
-    local_allowed=(effective_finance_mode(cid,rules)!='off' and
-                   mini_group_finance_allowed(cid,uid,kind))
-    # Editing an existing record is allowed even when new finance input is off,
-    # provided this actor has the same finance-management permission.
-    if existing and mini_group_finance_allowed(cid,uid,kind):local_allowed=True
+    local_allowed=effective_finance_mode(cid,rules)!='off' or bool(existing)
     if not txs and not existing:
         routes=system_routes()
         if not routes._path(cid).is_file() or not any(r['finance_enabled'] for r in routes.deliveries(cid,mid)):return
         _schedule_link_change(cid,mid,(),day,delete=True);return
     if local_allowed:
         changed=STORE.replace_message_transactions(cid,f'tg:{cid}:{mid}',txs,day=day,message_id=int(mid))
+        LOG.info('FINANCE edit chat=%s msg=%s policy=%s parsed=%s changed=%s',cid,mid,finance_reason,len(txs),bool(changed))
         if changed:
             MEGA.mark_dirty()
             if kind=='private' and effective_finance_mode(cid,rules) in ('visible','compact'):
@@ -3538,6 +3536,29 @@ def mini_group_finance_allowed(cid,uid,kind):
     return role in ('admin','accountant','operator') or ALLOW_GROUP_FINANCE
 
 
+def telegram_finance_policy(cid,uid,kind,msg,human):
+    """Source accounting is independent of the presence of outgoing routes."""
+    if _own_bot_post(msg):return None,'own_bot'
+    if kind=='channel':return None,'channel'
+    rules=chat_rules(cid)
+    if not rules or not rules.registered(cid):return None,'group_not_connected'
+    if cid<0 and cid in system_routes()._disabled():return None,'group_inactive'
+    if human:
+        if not _user_can_process(cid,uid,kind):return None,'group_not_connected'
+        if not mini_group_finance_allowed(cid,uid,kind):return None,'telegram_input_or_role_disabled'
+        return rules,'human'
+    if kind not in ('group','supergroup'):return None,'nonhuman_private'
+    sender=msg.get('from') or {};sender_chat=msg.get('sender_chat') or {}
+    # Same-group anonymous administrators and external bot posts are opt-in.
+    # Never treat a linked channel or our own generated receipts as input.
+    if sender_chat:
+        if sender_chat.get('id')!=cid:return None,'foreign_sender_chat'
+    elif not (sender.get('is_bot') and type(uid) is int and uid>0):return None,'unknown_sender'
+    if not mini_group.flag(__import__(__name__),cid,'telegram_input'):return None,'telegram_input_disabled'
+    if not OWNER_ID or system_routes().get_setting(cid,'forward_bot_messages','0')!='1':return None,'bot_input_disabled'
+    return rules,'bot_or_anonymous_enabled'
+
+
 def _mini_telegram_input(msg):
     """Telegram is an input channel only. Never enter legacy menu/form state.
 
@@ -3567,7 +3588,7 @@ def _mini_telegram_input(msg):
             # Discovery grants routing catalogue visibility, not finance access.
             # A confirmed Telegram administrator can connect an unclaimed group.
             if owner is None and OWNER_ID:_background_group_claim(cid,uid if human and system_owner(uid) else OWNER_ID,chat)
-            elif owner and not tenant_rules(owner).registered(cid):_background_group_claim(cid,owner,chat,force=True)
+            elif owner and not tenant_rules(owner).legacy_registered(cid) and cid not in system_routes()._disabled():_background_group_claim(cid,owner,chat,force=True)
     if kind in ('group','supergroup') and msg.get('new_chat_title'):
         rules=chat_rules(cid)
         if rules and rules.registered(cid):
@@ -3622,11 +3643,8 @@ def _mini_telegram_input(msg):
     if control and kind=='private':
         LOG.info('FORWARD input src=%s msg=%s decision=private_control',cid,mid);return
     if not _content_payload_present(msg,raw):return
-    # Only genuine users may create local ledger entries; anonymous and bot
-    # posts are limited to explicit forwarding routes, as in the original bot.
-    rules=chat_rules(cid) if human and kind!='channel' else None
-    allowed=bool(rules and _user_can_process(cid,uid,kind) and rules.registered(cid)
-                 and mini_group_finance_allowed(cid,uid,kind))
+    rules,finance_reason=telegram_finance_policy(cid,uid,kind,msg,human)
+    allowed=rules is not None
     mode=effective_finance_mode(cid,rules) if allowed else 'off'
     routes=unified_routes(cid) if OWNER_ID else []
     reason='routes_ready' if routes else 'no_effective_routes'
@@ -3647,6 +3665,9 @@ def _mini_telegram_input(msg):
         try:inserted=store_message_finance(cid,f'tg:{cid}:{mid}',day,txs,mid)
         finally:BUSINESS_SCOPE.reset(token)
         if inserted:MEGA.mark_dirty()
+    if kind in ('group','supergroup'):
+        decision=('recorded' if inserted else 'duplicate' if txs else 'mode_off' if allowed and mode=='off' else 'control' if control else 'no_amount' if allowed else finance_reason)
+        LOG.info('FINANCE input chat=%s msg=%s decision=%s policy=%s mode=%s parsed=%s inserted=%s',cid,mid,decision,finance_reason,mode,len(txs),inserted)
     if routes:
         # Even when source accounting is off, enabled destination finance
         # routes still receive the parsed amount. No raw Telegram menu dispatch.
@@ -3730,7 +3751,7 @@ def _boot_diagnostic(update):
         text=render_memory.view(MEGA.transport,cache_counts={"Панели чатов":len(PANEL_UI.states),"Контексты владельцев":len(_TENANT_CONTEXTS),"Сессии Google":len(google_auto.SESSIONS)+len(google_auto.ALL_SESSIONS)+len(google_technical.SESSIONS),"Кэш папок MEGA":len(MEGA.browser_cache)})
     else:
         client=MEGA._rc.status() if MEGA._rc and MEGA.transport=='megacmd' else {}
-        text=(f'⏳ <b>Mini_app 2.7.104 — восстановление</b>\nТранспорт: {escape(MEGA.transport)}\n'
+        text=(f'⏳ <b>Mini_app 2.7.105 — восстановление</b>\nТранспорт: {escape(MEGA.transport)}\n'
               f'Состояние: {escape(str(status["state"]))}\nЭтап MEGAcmd: {escape(str(client.get("stage","—")))}\n'
               f'Время этапа: {client.get("stage_elapsed_s",0)} с\nПопыток входа: {client.get("login_attempts",0)}\n'
               f'Причина: {escape(str(status["reason"] or "—"))}\nФинансовые изменения пока не принимаются.\n'
@@ -3750,7 +3771,7 @@ class Handler(BaseHTTPRequestHandler):
     def _health(self,with_body):
         if self.path not in {'/health','/','/keepalive'}:
             self.send_error(404);return
-        body=json.dumps({'ok':True,'service':'pereprava-finance','version':'2.7.104','edition':BUILD_NAME,
+        body=json.dumps({'ok':True,'service':'pereprava-finance','version':'2.7.105','edition':BUILD_NAME,
                          'callback_performance':fast_engine.callback_stats(),'google_performance':google_menu.gs.latency_stats(),'restore_ready':BOOT_READY.is_set(),'mega_ready':bool(MEGA.enabled and BOOT_RECOVERY_STATUS['state']=='ready' and MEGA._worker and MEGA._worker.is_alive()),'mega_last_confirmed':int(max(MEGA.last_critical_ok,MEGA.last_full_uploaded)),'mega_last_error':bool(MEGA.last_snapshot_error or MEGA.setup_problem),'mega_restore_snapshot_pending':bool(MEGA.pending_restore()),'mega_setup_problem':MEGA.setup_problem,'recovery_state':BOOT_RECOVERY_STATUS['state'],
                          'recovery_attempt':BOOT_RECOVERY_STATUS['attempt'],'recovery_reason':BOOT_RECOVERY_STATUS['reason'],
                          'recovery_retry_seconds':BOOT_RECOVERY_STATUS['retry_seconds'],
@@ -3818,7 +3839,7 @@ def notify_owner_ready_once():
     now=datetime.now(TZ).strftime('%Y-%m-%d %H:%M:%S %Z')
     commit=escape((os.getenv('RENDER_GIT_COMMIT') or '').strip()[:12] or '—')
     notice=(f'✅ <b>Бот запущен</b>\n'
-            f'🤖 {BUILD_NAME} · Mini_app 2.7.104\n'
+            f'🤖 {BUILD_NAME} · Mini_app 2.7.105\n'
             f'🧩 Интерфейс: {EDITION_DESCRIPTION}\n'
             f'🌐 Webhook: зарегистрирован\n'
             f'🕒 Старт: {now}\n'

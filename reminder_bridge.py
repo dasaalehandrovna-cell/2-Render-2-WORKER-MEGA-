@@ -83,8 +83,15 @@ def target_scope(bot,cid,user):
             for x in bot.tenant_rules(account).known_chats():
                 dest=int(x['chat_id'])
                 if x.get('chat_type')=='inactive':continue
-                if (dest>0 and dest in accounts) or (dest<0 and bot.can_manage(dest,user,'group')):
+                if (dest>0 and dest in accounts) or (dest<0 and dest not in bot.system_routes()._disabled() and bot.can_manage(dest,user,'group')):
                     result[dest]={'id':dest,'title':str(x.get('title') or '')[:100]}
+        # Use the same group candidates as the Mini App, with the existing
+        # manager-only reminder permission; never expose another tenant's chat.
+        from mini_app import group_catalog_candidates
+        for x in group_catalog_candidates(bot,user):
+            dest=int(x['chat_id'])
+            if x['chat_type'] not in ('channel','inactive') and bot.can_manage(dest,user,'group') and dest not in bot.system_routes()._disabled():
+                result[dest]={'id':dest,'title':str(x.get('title') or dest)[:100]}
         return list(result.values())
     except Exception:return []
 

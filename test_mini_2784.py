@@ -34,12 +34,12 @@ def test_selected_currency_and_numeric_no_debounce(local):
 def test_bot_forward_switch_per_source(local,monkeypatch):
     s,_,_=local;rules=bot.tenant_rules(U);rules.remember(U,'private','private');rules.remember(G,'source','supergroup');rules.remember(D,'target','supergroup');rules.set_route(G,D,'normal',True);rules.set_route(U,D,'normal',True)
     engine=Mock();monkeypatch.setattr(bot,'chat_engine',lambda cid:engine)
-    post=message('Автоматический чек 150',108,G,555,**{'from':{'id':555,'is_bot':True}})
+    post=message('150 ARS Автоматический чек',108,G,555,**{'from':{'id':555,'is_bot':True}})
     send(post);assert not engine.schedule.called
     api('forward_set',source=str(G),target=str(D),kind='bots',enabled=True)
     assert api('forward',source=str(G),target=str(D))['bot_messages'] is True
     send(post);assert engine.schedule.call_count==1
-    assert not s._file(G).is_file() or not s.transaction_by_key(G,f'tg:{G}:108')
+    assert s.transaction_by_key(G,f'tg:{G}:108')['amount_minor']==-15000
     # Manual forward from a bot still counts in the user's own ledger.
     send(message('100',109,forward_origin={'type':'user','sender_user':{'id':555,'is_bot':True}}))
     assert s.transaction_by_key(U,f'tg:{U}:109')['amount_minor']==-10000

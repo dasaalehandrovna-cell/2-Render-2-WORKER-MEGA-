@@ -198,7 +198,7 @@ def confirm_catalog_group(bot,uid,cid,title,kind):
         account=owner if owner is not None else uid
         # The system catalogue is global; a finance cabinet still needs its
         # own verified administrator and must never steal another tenant.
-        if owner is None or not bot.tenant_rules(account).registered(cid):
+        if cid not in rules._disabled() and (owner is None or not bot.tenant_rules(account).legacy_registered(cid)):
             try:
                 m=bot.TG.call('getChatMember',{'chat_id':cid,'user_id':account},timeout=5)
                 if isinstance(m,dict) and m.get('status') in ('creator','administrator') and rules.catalog_status(cid)!='left':
@@ -347,6 +347,25 @@ def reconcile_restore_chats(bot,uid):
         return {'archived':None,'unknown':None}
 
 
+def group_catalog_candidates(bot,uid):
+    """One candidate set for finance, group settings, restore and reminder pickers.
+
+    Candidates are not access grants. Each consumer applies its own role policy.
+    The system catalogue supplies labels; owner bindings/explicit roles decide access.
+    """
+    accounts=bot.system_owner_ids() if is_owner(bot,uid) else {uid}
+    known={int(x['chat_id']):x for account in accounts for x in bot.tenant_rules(account).known_chats() if int(x['chat_id'])<0}
+    if is_owner(bot,uid):
+        for x in bot.system_routes().known_chats():
+            gid=int(x['chat_id'])
+            if gid<0 and (gid not in known or x['chat_type'] in ('group','supergroup','channel','inactive')):known[gid]=x
+    for path in Path(bot.STORE.root).glob('chat_-*/forwarding.sqlite3'):
+        try:gid=int(path.parent.name[5:])
+        except ValueError:continue
+        if gid<0:known.setdefault(gid,{'chat_id':gid,'title':f'Группа {gid}','chat_type':'historical'})
+    return sorted(known.values(),key=lambda x:(str(x['title']).casefold(),int(x['chat_id'])))
+
+
 def _data(bot,uid,payload,verified_start=""):
     if not isinstance(payload,dict):raise ValueError('Некорректный запрос')
     action=payload.get('action')
@@ -354,7 +373,7 @@ def _data(bot,uid,payload,verified_start=""):
     if not rules.account_started() and rules.remember(uid,str(uid),'private'):bot.MEGA.mark_dirty()
     if not allowed(bot,uid,uid):raise PermissionError('Нет доступа к аккаунту.')
     if action=='chat_audit':
-        return audit_known_chats(bot,uid,{'page':payload.get('page',0)})
+        return audit_known_chats(bot,uid,{'page':payload.get('page',0),'_include_inactive':True})
     if action=='chat_archive':return archived_chats(bot,uid)
     if action=='chat_reconcile':
         if not is_owner(bot,uid):raise PermissionError('Только владелец системы.')
@@ -362,22 +381,16 @@ def _data(bot,uid,payload,verified_start=""):
     if action=='chats':
         target=mini_group.launch_target(bot,uid,verified_start)
         chats=[{'id':str(uid),'title':'Личный чат','role':'owner'}]
-        for item in {int(x['chat_id']):x for account in (bot.system_owner_ids() if is_owner(bot,uid) and hasattr(bot,'system_owner_ids') else {uid}) for x in bot.tenant_rules(account).known_chats()}.values():
+        for item in group_catalog_candidates(bot,uid):
             cid=int(item['chat_id'])
-            if item['chat_type'] in ('group','supergroup') and allowed(bot,uid,cid):
-                chats.append({'id':str(cid),'title':str(item['title'])[:160],'role':access_role(bot,uid,cid)})
-        if hasattr(bot,'tenant_directory'):
-            seen={x['id'] for x in chats}
-            from tenant_auth import group_role
-            for path in Path(bot.STORE.root).glob('chat_-*/forwarding.sqlite3'):
-                try:gid=int(path.parent.name[5:])
-                except ValueError:continue
-                if gid in bot.system_routes()._disabled() or str(gid) in seen or not group_role(bot.tenant_directory(),gid,uid):continue
-                role=access_role(bot,uid,gid)
-                if not role:continue
-                rules=bot.chat_rules(gid)
-                title=next((x['title'] for x in rules.known_chats() if int(x['chat_id'])==gid),str(gid))
-                chats.append({'id':str(gid),'title':str(title)[:160],'role':role})
+            if item['chat_type'] in ('channel','inactive'):continue
+            role=access_role(bot,uid,cid)
+            if role:
+                title=item['title']
+                if item['chat_type'] in ('historical','discovered'):
+                    own=bot.chat_rules(cid)
+                    if own:title=next((x['title'] for x in own.known_chats() if int(x['chat_id'])==cid),title)
+                chats.append({'id':str(cid),'title':str(title)[:160],'role':role})
         if target and not any(x['id']==target['chat'] for x in chats):raise PermissionError('Группа недоступна.')
         return {'chats':chats,'launch':target,'today':bot.today(),'owner_scope':{'available':is_owner(bot,uid) and uid!=bot.OWNER_ID,'shared':scope_id(bot,uid)!=uid,'id':str(scope_id(bot,uid))}}
     cid=int(payload.get('chat',uid))
@@ -1248,7 +1261,7 @@ def _module(bot,cid,uid,action,p):
         rules=bot.system_routes();src=int(p['source']);dst=int(p['target']);kind=p['kind'];enabled=p['enabled']
         if kind=='bots':
             if not rules.registered(src) or type(enabled) is not bool:raise ValueError('Недоступный источник')
-            rules.set_setting(src,'forward_bot_messages','1' if enabled else '0');bot.MEGA.mark_dirty();return {'notice':'Пересылка сообщений от ботов сохранена.'}
+            rules.set_setting(src,'forward_bot_messages','1' if enabled else '0');bot.MEGA.mark_dirty();bot.LOG.info('FORWARD bot input configured src=%s enabled=%s',src,enabled);return {'notice':'Приём и пересылка сообщений от ботов сохранены.'}
         if src==dst or not rules.registered(src) or not rules.registered(dst) or kind not in ('finance','normal') or type(enabled) is not bool:raise ValueError('Недоступная связь')
         pair=bot.forwarding_config_pair(src,dst)
         if pair is None:raise ValueError('Связь общего контура работает автоматически.')
