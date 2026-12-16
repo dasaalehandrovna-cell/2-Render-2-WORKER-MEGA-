@@ -505,9 +505,9 @@ def restore_reminders_remote(bot,uid,cid,source,*,apply):
     data=json.loads(source.read_text(encoding='utf8'))
     if data.get('chat_id')!=cid:raise ValueError('Другой ID напоминаний в архиве.')
     allowed={x['id'] for x in bridge.target_scope(bot,cid,uid)}|{cid}
-    # Keep previously archived recipients in the saved schedule; dispatcher still blocks delivery.
-    allowed.update(int(x['id']) for x in archived_chats(bot,uid)['rows'])
-    body={'chat':cid,'user':uid,'action':'reminder_restore_apply' if apply else 'reminder_restore_check','targets_allowed':sorted(allowed),'events':data['events']}
+    from mini_migration import normalize_reminder_targets
+    events,normalization=normalize_reminder_targets(data,allowed)
+    body={'chat':cid,'user':uid,'action':'reminder_restore_apply' if apply else 'reminder_restore_check','targets_allowed':sorted(allowed),'events':events}
     wire=json.dumps(body,ensure_ascii=False,separators=(',',':')).encode()
     if len(wire)>2*1024*1024:raise ValueError('Напоминания превышают 2 МБ: нужен офлайн-комплект.')
     req=urllib.request.Request(bridge.URL+'/v1/web-reminder',data=wire,headers={'Content-Type':'application/json','Authorization':'Bearer '+bridge.KEY},method='POST')
@@ -517,7 +517,7 @@ def restore_reminders_remote(bot,uid,cid,source,*,apply):
         raise ValueError('Napominalka не подтвердила восстановление (HTTP '+str(exc.code)+'). Проверьте версию 2.7.66, область чата и получателей.') from None
     except (OSError,ValueError) as exc:raise RuntimeError('Связь с Napominalka не подтверждена.') from None
     if not isinstance(result,dict) or not result.get('ok') or result.get('chat')!=cid or result.get('mode')!='auto' or result.get('restore_version')!=1:raise RuntimeError('Napominalka не подтвердила ID и контур.')
-    return result
+    return {**result,'normalization':normalization}
 
 
 def google_extra(bot,cid,uid,action,p):
@@ -1022,7 +1022,7 @@ def directive_restore(bot,uid,cid,stage,digest,token,*,selected_only=False,sourc
         if transport is not None and hasattr(transport,'later'):
             transport.later(0,lambda:reconcile_restore_chats(bot,uid));audit='scheduled'
         bot.LOG.info('RESTORE complete source=%s target=%s modules=%s records=%s reminder_confirmed=%s',source_chat,cid,committed,restored_records,bool(reminder_result))
-        return {'notice':f'Директивно восстановлено локальных модулей: {committed}; чатов: {len({int(f.parent.name[5:]) for f in modules})}. '+(f'Перенос {source_chat} → {cid}. Старые связи с сообщениями отключены; пропущено маршрутов: {migration_report["skipped_routes"]}, отключено неизвестных: {migration_report["disabled_routes"]}.' if mapped else 'Исходные ID сохранены.')+(' Напоминания заменены; облачное сохранение ещё не подтверждено.' if reminder_result else ' '+reminder_error if reminder_error else ' Напоминалка не изменена.')+(' Локальная резервная копия сохранена.' if backup_path else '')+mini_recovery.snapshot_notice(state), 'mega_snapshot':state,'modules':committed,'records':restored_records,'chat_count':len({int(f.parent.name[5:]) for f in modules}),'restored_chat_rows':restored_chat_rows,'reminder_chats':rem,'reminder_status':'restored' if reminder_result else 'unconfirmed' if reminder_error else 'not_restored' if rem else 'not_in_archive','reminder_records':reminder_result['records'] if reminder_result else None,'reminder_targets':reminder_result['targets'] if reminder_result else None,'selected_chat':str(cid) if selected_only else None,'source_chat':str(source_chat) if selected_only else None,'migration_report':migration_report,'chat_audit_status':audit,'backup_sent':backup_sent,'backup_saved':bool(backup_path),'backup_name':backup_path.name if backup_path else ''}
+        return {'notice':f'Директивно восстановлено локальных модулей: {committed}; чатов: {len({int(f.parent.name[5:]) for f in modules})}. '+(f'Перенос {source_chat} → {cid}. Старые связи с сообщениями отключены; пропущено маршрутов: {migration_report["skipped_routes"]}, отключено неизвестных: {migration_report["disabled_routes"]}.' if mapped else 'Исходные ID сохранены.')+((' Напоминания заменены; облачное сохранение ещё не подтверждено.' + (f' Объединено получателей: {reminder_result["normalization"]["merged_recipients"]}; отключено недоступных: {reminder_result["normalization"]["disabled_recipients"]}; приостановлено напоминаний без получателей: {reminder_result["normalization"]["paused_reminders"]}.' if reminder_result.get('normalization') else '')) if reminder_result else ' '+reminder_error if reminder_error else ' Напоминалка не изменена.')+(' Локальная резервная копия сохранена.' if backup_path else '')+mini_recovery.snapshot_notice(state), 'mega_snapshot':state,'modules':committed,'records':restored_records,'chat_count':len({int(f.parent.name[5:]) for f in modules}),'restored_chat_rows':restored_chat_rows,'reminder_chats':rem,'reminder_status':'restored' if reminder_result else 'unconfirmed' if reminder_error else 'not_restored' if rem else 'not_in_archive','reminder_records':reminder_result['records'] if reminder_result else None,'reminder_targets':reminder_result['targets'] if reminder_result else None,'reminder_normalization':reminder_result.get('normalization',{}) if reminder_result else {},'selected_chat':str(cid) if selected_only else None,'source_chat':str(source_chat) if selected_only else None,'migration_report':migration_report,'chat_audit_status':audit,'backup_sent':backup_sent,'backup_saved':bool(backup_path),'backup_name':backup_path.name if backup_path else ''}
     except Exception as exc:
         # No retry after a commit attempt, even if its acknowledgement failed.
         # Before any commit, rollbacks have run in ExitStack; keep verified upload
