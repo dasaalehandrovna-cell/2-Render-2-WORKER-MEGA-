@@ -179,6 +179,8 @@ def data(bot,uid,payload,verified_start=""):
         action=payload.get('action')
         if isinstance(action,str) and action.startswith(('restore_','legacy_restore_')):
             bot.LOG.warning('RESTORE API failed action=%s target=%s type=%s',action[:48],cid,type(exc).__name__)
+        elif isinstance(action,str) and (action in FORM_KINDS or action in ('delete','category_delete','currency_add','currency_remove','currency_mode','reserve_enabled','mini_view_set','finance_mode','display_setting')):
+            bot.LOG.warning('MINI mutation failed action=%s target=%s type=%s',action[:48],cid,type(exc).__name__)
         raise
     finally:
         from mini_diag import sample
@@ -483,7 +485,7 @@ def reminder_api(bot,uid,cid,p):
     import urllib.request
     if not bridge.configured():raise ValueError('Сервер напоминаний не настроен')
     action=p['action'];body={'chat':scope_id(bot,cid),'user':uid,'action':action,'targets_allowed':[x['id'] for x in bridge.target_scope(bot,cid,uid)]}
-    for k in ('id','revision','text','interval','start_date','end_date','start_hour','end_hour','targets','targets_revision','enabled','state','request_id','page'):
+    for k in ('id','revision','text','interval','start_date','end_date','start_hour','end_hour','targets','targets_revision','settings_revision','enabled','state','request_id','page'):
         if k in p:body[k]=p[k]
     req=urllib.request.Request(bridge.URL+'/v1/web-reminder',data=json.dumps(body,ensure_ascii=False).encode(),headers={'Content-Type':'application/json','Authorization':'Bearer '+bridge.KEY},method='POST')
     from fast_engine import request_timeout
@@ -491,7 +493,12 @@ def reminder_api(bot,uid,cid,p):
         with urllib.request.urlopen(req,timeout=request_timeout('reminder_request',default=8)) as response:result=json.load(response)
     except __import__('urllib.error',fromlist=['HTTPError']).HTTPError as exc:
         if exc.code==404:raise ValueError('Обновите отдельный сервер Napominalka.') from None
-        if exc.code in (400,409):raise ValueError('Напоминание изменилось или параметры неверны. Обновите список.') from None
+        if exc.code in (400,409):
+            try:code=json.loads(exc.read(4096)).get('error')
+            except Exception:code=None
+            reasons={'key':'Неверный ID напоминания. Обновите сервер Napominalka.','revision':'Настройки напоминания изменились. Обновите список.','target revision':'Получатели изменились. Обновите список.','targets':'Проверьте получателей напоминания.','target scope':'Получатель недоступен.','schedule':'Укажите действующее расписание и активного получателя.','expired schedule':'Срок расписания истёк. Измените дату окончания.','fields':'Проверьте текст и даты расписания.','number':'Проверьте интервал и часы.','date':'Проверьте дату.'}
+            bot.LOG.warning('REMINDER edit rejected action=%s chat=%s code=%s',action,cid,code if code in reasons else 'unknown')
+            raise ValueError(reasons.get(code,'Напоминание изменилось или параметры неверны. Обновите список.')) from None
         raise RuntimeError('Сервер напоминаний недоступен') from None
     if not isinstance(result,dict) or not result.get('ok'):raise RuntimeError('Ответ напоминалки не подтверждён')
     return result
@@ -691,6 +698,10 @@ def restore_preview(bot,uid,cid,token,source):
                     with closing(restore.ro_sqlite(folder/'finance.sqlite3')) as db:n=db.execute('SELECT COUNT(*) FROM ledger').fetchone()[0]
                 if files:archive_chats.append({'id':folder.name[5:],'title':titles.get(int(folder.name[5:]),'Чат '+folder.name[5:]),'records':n,'modules':sorted(f.stem for f in files),'reminders':(out/'reminders'/f'{folder.name}.json').is_file()})
                 records+=n;sqlite_modules+=len(files)
+            listed={x['id'] for x in archive_chats}
+            for f in sorted((out/'reminders').glob('chat_*.json')):
+                key=f.stem[5:]
+                if key not in listed:archive_chats.append({'id':key,'title':titles.get(int(key),'Чат '+key),'records':0,'modules':[],'reminders':True})
         archive_digest=bot._file_sha256(source)
         digest=bot._file_sha256(finance) if finance.is_file() else archive_digest;expires=int(time.time())+bot.STORE.timers(cid)['restore']
         # Original compact archive remains staged only until confirmation or expiration.
@@ -803,7 +814,7 @@ def web_restore_action(bot,uid,cid,p):
             if p['action']=='restore_direct_selected':
                 source_chat=p.get('source_chat',str(cid))
                 if not isinstance(source_chat,str) or not re.fullmatch(r'-?[1-9][0-9]{0,15}',source_chat) or abs(int(source_chat))>=2**52:raise ValueError('Выберите исходный чат архива.')
-                return directive_restore(bot,uid,cid,stage,archive_digest,token,selected_only=True,source_chat=int(source_chat))
+                return directive_restore(bot,uid,cid,stage,archive_digest,token,selected_only=True,source_chat=int(source_chat),selected_modules=p.get('restore_modules'))
             return directive_restore(bot,uid,cid,stage,archive_digest,token)
         claimed=root/f'prepare_{uid}_{cid}_{token}'
         try:stage.rename(claimed)
@@ -868,7 +879,7 @@ def web_restore_action(bot,uid,cid,p):
         shutil.rmtree(claimed,ignore_errors=True)
         with bot.RESTORE_MUTEX:bot.RESTORE_BUSY.discard(cid)
 
-def directive_restore(bot,uid,cid,stage,digest,token,*,selected_only=False,source_chat=None):
+def directive_restore(bot,uid,cid,stage,digest,token,*,selected_only=False,source_chat=None,selected_modules=None):
     """Administrator-confirmed, scoped replacement of local business tables.
 
     Original physical chat IDs are retained. Never install SQL/schema from an
@@ -902,19 +913,28 @@ def directive_restore(bot,uid,cid,stage,digest,token,*,selected_only=False,sourc
             manifest=json.loads(z.read('manifest.json'))
             ids=manifest['chat_ids']
         out=claimed/'verified_all';restore.import_full(source,out)
-        if selected_only and (source_chat not in ids or not (out/f'chat_{source_chat}'/'finance.sqlite3').is_file()):raise ValueError('В архиве нет финансовой базы выбранного исходного чата.')
+        if selected_only and source_chat not in ids:raise ValueError('В архиве нет финансовой базы выбранного исходного чата.')
+        if selected_only and selected_modules is not None:
+            if not isinstance(selected_modules,list) or not selected_modules or any(not isinstance(x,str) or x not in ('finance','forwarding','ui','reminders') for x in selected_modules) or len(set(selected_modules))!=len(selected_modules):raise ValueError('Выберите бизнес-модули для замены.')
+        elif selected_only and not (out/f'chat_{source_chat}'/'finance.sqlite3').is_file():raise ValueError('В архиве нет финансовой базы выбранного исходного чата.')
         modules=sorted((out/f'chat_{source_chat}').glob('*.sqlite3') if selected_only else out.glob('chat_*/*.sqlite3'))
         reminder_source=out/'reminders'/f'chat_{source_chat}.json'
+        restore_reminders=selected_only and reminder_source.is_file()
+        if selected_only and selected_modules is not None:
+            available={f.stem for f in modules}|({'reminders'} if restore_reminders else set())
+            if not set(selected_modules)<=available:raise ValueError('Выбранный модуль отсутствует в архиве.')
+            modules=[f for f in modules if f.stem in selected_modules]
+            restore_reminders=restore_reminders and 'reminders' in selected_modules
         phase='prepare_reminders'
-        if mapped and reminder_source.is_file():
+        if mapped and restore_reminders:
             from mini_migration import reminder_file
             reminder_source=reminder_file(reminder_source,claimed/'mapped_reminders'/f'chat_{cid}.json',source_chat,cid)
         reminder_result=None;reminder_error=''
-        if selected_only and reminder_source.is_file():
+        if restore_reminders:
             # No remote calls inside a local SQLite transaction. Fail before local writes on unsupported bridge.
             phase='reminder_preflight'
             restore_reminders_remote(bot,uid,cid,reminder_source,apply=False)
-        if not modules:raise ValueError('В архиве нет локальных модулей.')
+        if not modules and not restore_reminders:raise ValueError('В архиве нет выбранных модулей.')
         if len(modules)>100:raise ValueError('Более 100 модулей: используйте полный офлайн-комплект.')
         phase='prepare_local'
         raw=bot.STORE.physical_storage();rules=bot.system_routes()
@@ -994,7 +1014,7 @@ def directive_restore(bot,uid,cid,stage,digest,token,*,selected_only=False,sourc
                     if n!=src.execute('SELECT COUNT(*) FROM ledger').fetchone()[0]:raise ValueError('Не совпадает число финансовых записей.')
                     restored_records+=n;restored_chat_rows[str(target)]=n
                 if db.execute('PRAGMA foreign_key_check').fetchone():raise ValueError('Нарушены связи базы: '+str(target)+'/'+module)
-            phase='commit_local';commit_started=True
+            phase='commit_local';commit_started=bool(plans)
             for _,module,db,_,_,_ in plans:
                 current_module=module
                 db.commit();committed+=1
@@ -1010,19 +1030,20 @@ def directive_restore(bot,uid,cid,stage,digest,token,*,selected_only=False,sourc
             r._disabled_cache=None;r._account_started=None
         if hasattr(bot,'tenant_directory'):bot.tenant_directory()._cached.clear()
         import mini_recovery
-        state=mini_recovery.request_snapshot(bot,[target_rel(f) for f in modules])
-        rem=int(reminder_source.is_file()) if selected_only else len(list(out.glob('reminders/chat_*.json')))
+        state=mini_recovery.request_snapshot(bot,[target_rel(f) for f in modules]) if modules else None
+        rem=int(restore_reminders) if selected_only else len(list(out.glob('reminders/chat_*.json')))
         if selected_only and rem:
+            commit_started=True
             try:reminder_result=restore_reminders_remote(bot,uid,cid,reminder_source,apply=True)
             except Exception as exc:
                 bot.LOG.warning('Reminder restore not confirmed for chat %s: %s',cid,type(exc).__name__)
                 reminder_error='Локальные базы заменены; замена напоминаний НЕ подтверждена. Проверьте список перед повтором.'
         transport=getattr(bot.TG,'transport',None)
         audit='not_started'
-        if transport is not None and hasattr(transport,'later'):
+        if any(f.stem=='forwarding' for f in modules) and transport is not None and hasattr(transport,'later'):
             transport.later(0,lambda:reconcile_restore_chats(bot,uid));audit='scheduled'
         bot.LOG.info('RESTORE complete source=%s target=%s modules=%s records=%s reminder_confirmed=%s',source_chat,cid,committed,restored_records,bool(reminder_result))
-        return {'notice':f'Директивно восстановлено локальных модулей: {committed}; чатов: {len({int(f.parent.name[5:]) for f in modules})}. '+(f'Перенос {source_chat} → {cid}. Старые связи с сообщениями отключены; пропущено маршрутов: {migration_report["skipped_routes"]}, отключено неизвестных: {migration_report["disabled_routes"]}.' if mapped else 'Исходные ID сохранены.')+((' Напоминания заменены; облачное сохранение ещё не подтверждено.' + (f' Объединено получателей: {reminder_result["normalization"]["merged_recipients"]}; отключено недоступных: {reminder_result["normalization"]["disabled_recipients"]}; приостановлено напоминаний без получателей: {reminder_result["normalization"]["paused_reminders"]}.' if reminder_result.get('normalization') else '')) if reminder_result else ' '+reminder_error if reminder_error else ' Напоминалка не изменена.')+(' Локальная резервная копия сохранена.' if backup_path else '')+mini_recovery.snapshot_notice(state), 'mega_snapshot':state,'modules':committed,'records':restored_records,'chat_count':len({int(f.parent.name[5:]) for f in modules}),'restored_chat_rows':restored_chat_rows,'reminder_chats':rem,'reminder_status':'restored' if reminder_result else 'unconfirmed' if reminder_error else 'not_restored' if rem else 'not_in_archive','reminder_records':reminder_result['records'] if reminder_result else None,'reminder_targets':reminder_result['targets'] if reminder_result else None,'reminder_normalization':reminder_result.get('normalization',{}) if reminder_result else {},'selected_chat':str(cid) if selected_only else None,'source_chat':str(source_chat) if selected_only else None,'migration_report':migration_report,'chat_audit_status':audit,'backup_sent':backup_sent,'backup_saved':bool(backup_path),'backup_name':backup_path.name if backup_path else ''}
+        return {'notice':f'Директивно восстановлено локальных модулей: {committed}; чатов: {len({int(f.parent.name[5:]) for f in modules})}. '+(f'Перенос {source_chat} → {cid}. Старые связи с сообщениями отключены; пропущено маршрутов: {migration_report["skipped_routes"]}, отключено неизвестных: {migration_report["disabled_routes"]}.' if mapped else 'Исходные ID сохранены.')+((' Напоминания заменены; облачное сохранение ещё не подтверждено.' + (f' Объединено получателей: {reminder_result["normalization"]["merged_recipients"]}; отключено недоступных: {reminder_result["normalization"]["disabled_recipients"]}; приостановлено напоминаний без получателей: {reminder_result["normalization"]["paused_reminders"]}.' if reminder_result.get('normalization') else '')) if reminder_result else ' '+reminder_error if reminder_error else ' Напоминалка не изменена.')+(' Локальная резервная копия сохранена.' if backup_path else '')+(mini_recovery.snapshot_notice(state) if state else ''), 'mega_snapshot':state,'restored_modules':sorted({f.stem for f in modules})+(['reminders'] if reminder_result else []),'modules':committed,'records':restored_records,'chat_count':len({int(f.parent.name[5:]) for f in modules}),'restored_chat_rows':restored_chat_rows,'reminder_chats':rem,'reminder_status':'restored' if reminder_result else 'unconfirmed' if reminder_error else 'not_restored' if rem else 'not_selected' if selected_modules is not None else 'not_in_archive','reminder_records':reminder_result['records'] if reminder_result else None,'reminder_targets':reminder_result['targets'] if reminder_result else None,'reminder_normalization':reminder_result.get('normalization',{}) if reminder_result else {},'selected_chat':str(cid) if selected_only else None,'source_chat':str(source_chat) if selected_only else None,'migration_report':migration_report,'chat_audit_status':audit,'backup_sent':backup_sent,'backup_saved':bool(backup_path),'backup_name':backup_path.name if backup_path else ''}
     except Exception as exc:
         # No retry after a commit attempt, even if its acknowledgement failed.
         # Before any commit, rollbacks have run in ExitStack; keep verified upload

@@ -24,6 +24,7 @@ def prepare(local,tmp_path,token='a'*32,reminders=True):
     src.add_transaction(OLD,f'tg:{OLD}:9',DAY,Transaction(-777,'USD','archive only',False),9)
     src.add_transaction(OLD,f'fwd:{D}:12:{OLD}',DAY,Transaction(250,'ARS','old forwarded',False),10,origin_chat_id=D,origin_uid='old')
     src.add_transaction(OTHER,'other-archive',DAY,Transaction(123,'ARS','never import',False),0)
+    src.set_operation_display(OLD,'show_ars',0);s.set_operation_display(G,'show_ars',1)
     r.set_route(OLD,D,'normal',True);r.set_route(OLD,UNKNOWN,'finance',True);r.set_route(OLD,G,'normal',True)
     r.set_setting(OLD,'finance_mode','silent');r.set_setting(OLD,'google_spreadsheet_id','old_google_1234567890')
     with r.connection(OLD) as db:db.execute("INSERT INTO deliveries(source_message,dest_chat,status,delivery_uid) VALUES(9,?,'claimed','archived')",(D,))

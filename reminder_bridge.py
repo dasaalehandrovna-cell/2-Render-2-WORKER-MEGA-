@@ -206,6 +206,7 @@ def effect(bot,payload,*,interactive=False,generation=None):
     try:return bot.TG.call(method,params,timeout=5)
     except bot.TelegramError as exc:
         if method=='editMessageText' and exc.code==400 and 'message is not modified' in str(exc).lower():return True
+        if method=='deleteMessage' and exc.code==400 and 'message to delete not found' in str(exc).lower():return True
         raise
 
 def serve(handler,bot):
