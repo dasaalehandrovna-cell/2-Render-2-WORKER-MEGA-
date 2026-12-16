@@ -213,7 +213,7 @@ def confirm_catalog_group(bot,uid,cid,title,kind):
 
 
 def check_restore_route_targets(bot,uid,source,target,modules,allowed):
-    """Check only referenced group recipients, before SQLite write transactions."""
+    """Verify referenced recipients, before SQLite write transactions; getChat does not guarantee delivery."""
     import restore
     from contextlib import closing
     candidates=set()
@@ -221,19 +221,23 @@ def check_restore_route_targets(bot,uid,source,target,modules,allowed):
         if f.stem!='forwarding':continue
         with closing(restore.ro_sqlite(f)) as db:
             candidates.update(int(r[0]) for r in db.execute('SELECT dest_chat FROM routes WHERE normal_enabled=1 OR finance_enabled=1'))
-    candidates={c for c in candidates if c<0 and c not in (source,target) and c not in allowed}
+    candidates={c for c in candidates if c and c not in (source,target) and c not in allowed}
     if not candidates:return allowed
     # No call for a runtime without Telegram credentials (offline test/import).
     if not bot.BOT_TOKEN:return allowed
-    try:
-        me=bot.TG.call('getMe',timeout=5);bid=int(me['id'])
-    except Exception:return allowed
+    bid=None
+    if any(c<0 for c in candidates):
+        try:bid=int(bot.TG.call('getMe',timeout=5)['id'])
+        except Exception:pass
     for cid in sorted(candidates):
         try:
-            member=bot.TG.call('getChatMember',{'chat_id':cid,'user_id':bid},timeout=5)
-            if member.get('status') not in ('creator','administrator','member') and not (member.get('status')=='restricted' and member.get('is_member')):continue
+            if cid<0:
+                if bid is None:continue
+                member=bot.TG.call('getChatMember',{'chat_id':cid,'user_id':bid},timeout=5)
+                if member.get('status') not in ('creator','administrator','member') and not (member.get('status')=='restricted' and member.get('is_member')):continue
             info=bot.TG.call('getChat',{'chat_id':cid},timeout=5)
-            if info.get('id')!=cid or info.get('type') not in ('group','supergroup','channel'):continue
+            kinds=('private',) if cid>0 else ('group','supergroup','channel')
+            if info.get('id')!=cid or info.get('type') not in kinds:continue
             # Do not create another chat's business database during migration.
             # Record only verified routing metadata; audit attaches its cabinet separately.
             if bot.system_routes().catalog_seen(cid,info.get('title') or str(cid),info['type']):bot.MEGA.mark_dirty()
@@ -281,7 +285,9 @@ def audit_known_chats(bot,uid,payload):
                     pin=member=='creator' or (member=='administrator' and bool(m.get('can_pin_messages')))
             elif cid>0:
                 info=bot.TG.call('getChat',{'chat_id':cid},timeout=5)
-                if isinstance(info,dict) and info.get('id')==cid:state='private_known'
+                if isinstance(info,dict) and info.get('id')==cid:
+                    state='private_known'
+                    if info.get('type')=='private' and bot.system_routes().catalog_seen(cid,title,'private'):bot.MEGA.mark_dirty()
         except Exception as exc:
             # Telegram's explicit removal errors only; 400 chat not found,
             # 429 and network errors are inconclusive.
@@ -1037,7 +1043,7 @@ def directive_restore(bot,uid,cid,stage,digest,token,*,selected_only=False,sourc
                 src.execute('PRAGMA trusted_schema=OFF')
                 tables=BUSINESS_TABLES[module]
                 # A single-chat swap must not replace the account-wide chat catalog or settings.
-                if selected_only and module=='forwarding':tables=('routes','deliveries','settings')
+                if selected_only and module=='forwarding':tables=('routes','settings')
                 if mapped and module=='ui':tables=('ui_preferences',)
                 if mapped and module=='finance':tables=tuple(t for t in tables if t!='forward_local_overrides')+('forward_local_overrides',)
                 order=([t for t in ('categories','category_keywords','currency_history','ledger') if t in tables]+[t for t in tables if t not in ('categories','category_keywords','currency_history','ledger')]) if module=='finance' else list(tables)
@@ -1215,9 +1221,12 @@ def _module(bot,cid,uid,action,p):
         if not bot.forwarding_owner(uid):raise PermissionError('Нет прав пересылки.')
         rules=bot.system_routes();chats=[{'id':str(x['chat_id']),'title':str(x.get('title') or x['chat_id'])[:160]} for x in rules.known_chats() if rules.registered(int(x['chat_id']))]
         src=int(p.get('source',cid));dst=int(p.get('target',0))
-        if src!=dst and dst and rules.registered(src) and rules.registered(dst):route=rules.get_route(src,dst)
+        pair=bot.forwarding_config_pair(src,dst) if dst and src!=dst else None
+        effective=next((r for r in bot.unified_routes(src) if int(r['dest_chat'])==dst),None) if dst and src!=dst else None
+        if pair and rules.registered(src) and rules.registered(dst):route=rules.get_route(*pair)
         else:route=None
-        return {'chats':chats,'route':route,'bot_messages':rules.get_setting(src,'forward_bot_messages','0')=='1' if rules.registered(src) else False,'primary':cid==uid and is_owner(bot,uid),'additional_owner':rules.get_setting(bot.OWNER_ID,'additional_owner_id','0') if is_owner(bot,uid) else None}
+        history=rules.route_history(src,dst) if dst and src!=dst else []
+        return {'chats':chats,'route':route,'effective':effective,'history':history,'config_pair':[str(x) for x in pair] if pair else None,'shared_mirror':bool(dst and src!=dst and pair is None),'bot_messages':rules.get_setting(src,'forward_bot_messages','0')=='1' if rules.registered(src) else False,'primary':cid==uid and is_owner(bot,uid),'additional_owner':rules.get_setting(bot.OWNER_ID,'additional_owner_id','0') if is_owner(bot,uid) else None}
     if action=='forward_owner_set':
         if not is_owner(bot,uid) or not uid:raise PermissionError('Только системный владелец.')
         old=p.get('expected');new=p.get('owner')
@@ -1241,7 +1250,12 @@ def _module(bot,cid,uid,action,p):
             if not rules.registered(src) or type(enabled) is not bool:raise ValueError('Недоступный источник')
             rules.set_setting(src,'forward_bot_messages','1' if enabled else '0');bot.MEGA.mark_dirty();return {'notice':'Пересылка сообщений от ботов сохранена.'}
         if src==dst or not rules.registered(src) or not rules.registered(dst) or kind not in ('finance','normal') or type(enabled) is not bool:raise ValueError('Недоступная связь')
-        rules.set_route(src,dst,kind,enabled);bot.MEGA.mark_dirty();return {'notice':'Связь сохранена.'}
+        pair=bot.forwarding_config_pair(src,dst)
+        if pair is None:raise ValueError('Связь общего контура работает автоматически.')
+        if not all(rules.registered(x) for x in pair):raise ValueError('Недоступен основной чат общего контура.')
+        rules.set_route(*pair,kind,enabled);bot.MEGA.mark_dirty()
+        bot.LOG.info('FORWARD configured src=%s dst=%s storage_src=%s storage_dst=%s kind=%s enabled=%s',src,dst,*pair,kind,enabled)
+        return {'notice':'Связь сохранена.'+(' Общий контур: '+str(pair[0])+' → '+str(pair[1]) if pair!=(src,dst) else '')}
     if action=='memory':
         if not is_owner(bot,uid):raise PermissionError('Только системный владелец.')
         import render_memory

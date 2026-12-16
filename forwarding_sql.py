@@ -158,6 +158,12 @@ class ForwardStore:
             r=db.execute('SELECT normal_enabled,finance_enabled FROM routes WHERE dest_chat=?',(int(dst),)).fetchone()
         return dict(r) if r else {'normal_enabled':0,'finance_enabled':0}
 
+    def route_history(self,src,dst):
+        path=self._path(src)
+        if not path.is_file():return []
+        with self.connection(src) as db:
+            return [dict(r) for r in db.execute('SELECT source_message,status,dest_message,finance_done,changed_at FROM deliveries WHERE dest_chat=? ORDER BY changed_at DESC,source_message DESC LIMIT 5',(int(dst),))]
+
     def routes_fast(self,src):
         """Read existing route rows without initializing a never-routed chat.
 
@@ -695,6 +701,7 @@ class ForwardEngine:
             return True
         self.rules.reserve_batch(cid,mid,targets,canonical_finance_text(txs) if txs else '',day)
         self.mark_dirty()
+        LOG.info('FORWARD queued src=%s msg=%s targets=%s',cid,mid,len(targets))
         def work():
             # Finance-enabled destinations have priority, no separate ordered queues.
             all_ok=True
@@ -828,15 +835,17 @@ class ForwardEngine:
                 newmid=int(result['message_id'])
                 self.rules.record_copy(cid,mid,dst,newmid)
                 self.mark_dirty()
+                LOG.info('FORWARD sent src=%s msg=%s dst=%s dest_msg=%s',cid,mid,dst,newmid)
             except Exception as exc:
                 self.rules.failed(cid,mid,dst,str(exc))
                 self.mark_dirty()
-                LOG.warning('Copy failed %s:%s -> %s: %s',cid,mid,dst,type(exc).__name__)
+                LOG.warning('FORWARD failed src=%s msg=%s dst=%s type=%s code=%s',cid,mid,dst,type(exc).__name__,getattr(exc,'code',0))
                 return False
         elif row.get('status')=='sent':
             newmid=int(row.get('dest_message') or 0)
         else:
             # failed/claimed copies only through explicit retry; avoid duplicates.
+            LOG.info('FORWARD skipped src=%s msg=%s dst=%s status=%s',cid,mid,dst,row.get('status'))
             return False
         if finflag and not row.get('finance_done'):
             event_key=f'fwd:{cid}:{mid}:{dst}'
