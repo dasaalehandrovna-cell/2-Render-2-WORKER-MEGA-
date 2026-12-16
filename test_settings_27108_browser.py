@@ -1,0 +1,14 @@
+from pathlib import Path
+from playwright.sync_api import sync_playwright
+p=Path(__file__).resolve().parent / 'mini_assets'
+html=p.joinpath('index.html').read_text().replace('{{MINI_CSS}}',p.joinpath('style.css').read_text()).replace('<script src="https://telegram.org/js/telegram-web-app.js"></script>','').replace('<script src="/mini/app.js" defer></script>','')
+with sync_playwright() as pw:
+ b=pw.chromium.launch(executable_path='/usr/bin/chromium',headless=True,args=['--no-sandbox']);page=b.new_page(viewport={'width':390,'height':844});errors=[];page.on('pageerror',lambda e:errors.append(str(e)));page.set_content(html);page.add_script_tag(content=p.joinpath('app.js').read_text());page.evaluate('''() => {ready=true;options('chat',[['123','Личный'],['-100','FO']],'123');options('currency',[['ARS','ARS'],['USD','USD']],'ARS');$('day').value='2026-12-16';window.calls=[];window.demo={role:'owner',owner:true,private:true,user_id:'123',appearance:{preset:'minimal',theme:'auto',currency_decimals:{ARS:true,USD:true}},finance_mode:'silent',telegram_currency:'ARS',timers:[{key:'x',label:'Тест',value:10,min:1,max:100}]};api=async (body)=>{calls.push(body);if(body.action==='settings')return demo;if(body.action==='mini_view_set'){if(body.key==='currency_decimals')demo.appearance.currency_decimals[body.currency]=body.value;else demo.appearance[body.key]=body.value;return {appearance:demo.appearance};}return {notice:'ok'};};}''');page.evaluate("showSection('settings')");groups=page.locator('#extra > details.settings-accordion');assert groups.count()==11,groups.count();assert page.locator('#extra > details[open]').count()==0
+ prec=groups.filter(has_text='Цифры после запятой по валютам');prec.locator('summary').click();assert prec.locator('input').count()==2;prec.locator('input').nth(1).uncheck();assert page.evaluate("calls.some(x=>x.action==='mini_view_set'&&x.currency==='USD'&&x.value===false)");page.evaluate("showSection('settings')");assert prec.evaluate('(e)=>e.open');assert not prec.locator('input').nth(1).is_checked()
+ finance=groups.filter(has_text='Финансы и Telegram');finance.locator('summary').click();finance.locator('select').first.select_option('off');finance.get_by_role('button',name='Сохранить режим').click();assert page.evaluate("calls.some(x=>x.action==='finance_mode'&&x.mode==='off')")
+ assert page.evaluate("document.documentElement.scrollWidth<=innerWidth")
+ page.evaluate("demo={...demo,private:false,owner:true};$('chat').value='-100';showSection('settings')");assert groups.filter(has_text='Участники и настройки группы').count()==1;assert groups.filter(has_text='Render и MEGA').count()==0
+ page.evaluate("demo={...demo,role:'viewer',owner:false};showSection('settings')");assert groups.count()==3;assert page.locator('#extra button').count()==0
+ assert not errors,errors
+ print('Browser: owner personal/group/viewer; collapsed, open-state, currency mutation, finance mutation, width — PASS')
+ b.close()
