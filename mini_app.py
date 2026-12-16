@@ -174,7 +174,12 @@ def data(bot,uid,payload,verified_start=""):
     token=BUSINESS_SCOPE.set((bot.STORE,cid,scope_id(bot,cid)))
     begun=time.perf_counter();failed=False
     try:return _data(bot,uid,payload,verified_start)
-    except Exception:failed=True;raise
+    except Exception as exc:
+        failed=True
+        action=payload.get('action')
+        if isinstance(action,str) and action.startswith(('restore_','legacy_restore_')):
+            bot.LOG.warning('RESTORE API failed action=%s target=%s type=%s',action[:48],cid,type(exc).__name__)
+        raise
     finally:
         from mini_diag import sample
         sample('api',(time.perf_counter()-begun)*1000,failed);BUSINESS_SCOPE.reset(token)
@@ -887,6 +892,8 @@ def directive_restore(bot,uid,cid,stage,digest,token,*,selected_only=False,sourc
     source_chat=cid if source_chat is None else source_chat
     mapped=selected_only and source_chat!=cid
     migration_report={'skipped_routes':0,'disabled_routes':0}
+    phase='verify_archive';commit_started=False;retry_stage=False;current_module=''
+    bot.LOG.info('RESTORE begin source=%s target=%s selected=%s',source_chat,cid,selected_only)
     committed=0;backup_sent=False;backup_path=None;restored_records=0;restored_chat_rows={}
     try:
         source=claimed/'upload.zip'
@@ -898,15 +905,18 @@ def directive_restore(bot,uid,cid,stage,digest,token,*,selected_only=False,sourc
         if selected_only and (source_chat not in ids or not (out/f'chat_{source_chat}'/'finance.sqlite3').is_file()):raise ValueError('В архиве нет финансовой базы выбранного исходного чата.')
         modules=sorted((out/f'chat_{source_chat}').glob('*.sqlite3') if selected_only else out.glob('chat_*/*.sqlite3'))
         reminder_source=out/'reminders'/f'chat_{source_chat}.json'
+        phase='prepare_reminders'
         if mapped and reminder_source.is_file():
             from mini_migration import reminder_file
             reminder_source=reminder_file(reminder_source,claimed/'mapped_reminders'/f'chat_{cid}.json',source_chat,cid)
         reminder_result=None;reminder_error=''
         if selected_only and reminder_source.is_file():
             # No remote calls inside a local SQLite transaction. Fail before local writes on unsupported bridge.
+            phase='reminder_preflight'
             restore_reminders_remote(bot,uid,cid,reminder_source,apply=False)
         if not modules:raise ValueError('В архиве нет локальных модулей.')
         if len(modules)>100:raise ValueError('Более 100 модулей: используйте полный офлайн-комплект.')
+        phase='prepare_local'
         raw=bot.STORE.physical_storage();rules=bot.system_routes()
         # Only affected existing chat IDs are backed up; unrelated chats are untouched.
         def destination(f):return cid if selected_only else int(f.parent.name[5:])
@@ -916,7 +926,7 @@ def directive_restore(bot,uid,cid,stage,digest,token,*,selected_only=False,sourc
         with ExitStack() as stack:
             plans=[]
             for f in modules:
-                target=destination(f);module=f.stem
+                target=destination(f);module=f.stem;current_module=module
                 if int(f.parent.name[5:]) not in ids or module not in BUSINESS_TABLES:raise ValueError('Некорректная область архива.')
                 db=stack.enter_context(closing(rules.connect(target) if module=='forwarding' else raw.connect(target,module)))
                 src=stack.enter_context(closing(restore.ro_sqlite(f)))
@@ -936,6 +946,7 @@ def directive_restore(bot,uid,cid,stage,digest,token,*,selected_only=False,sourc
                 db.execute('BEGIN IMMEDIATE')
                 stack.callback(lambda d=db:d.rollback() if d.in_transaction else None)
                 plans.append((target,module,db,src,order,columns))
+            phase='backup_destination';current_module=''
             if live_ids:
                 # Keep a durable local backup OUTSIDE the disposable upload stage.
                 # Do not depend on Telegram/network acknowledgements to restore.
@@ -949,7 +960,9 @@ def directive_restore(bot,uid,cid,stage,digest,token,*,selected_only=False,sourc
                 try:os.fsync(fd)
                 finally:os.close(fd)
                 backup_path=backup
+            phase='replace_local'
             for target,module,db,src,order,columns in plans:
+                current_module=module
                 # A restore is not a change of server identity or a request to
                 # connect an old external workbook. Preserve existing local ACL
                 # settings and Google binding; new group ownership retains its
@@ -981,8 +994,11 @@ def directive_restore(bot,uid,cid,stage,digest,token,*,selected_only=False,sourc
                     if n!=src.execute('SELECT COUNT(*) FROM ledger').fetchone()[0]:raise ValueError('Не совпадает число финансовых записей.')
                     restored_records+=n;restored_chat_rows[str(target)]=n
                 if db.execute('PRAGMA foreign_key_check').fetchone():raise ValueError('Нарушены связи базы: '+str(target)+'/'+module)
-            for _,_,db,_,_,_ in plans:
+            phase='commit_local';commit_started=True
+            for _,module,db,_,_,_ in plans:
+                current_module=module
                 db.commit();committed+=1
+        phase='after_commit';current_module=''
         # Cache invalidation is essential for historical/new groups and owner routing.
         stores=[rules]+[x.get('rules') for x in getattr(bot,'_TENANT_CONTEXTS',{}).values() if isinstance(x,dict)]
         for r in stores:
@@ -1005,16 +1021,29 @@ def directive_restore(bot,uid,cid,stage,digest,token,*,selected_only=False,sourc
         audit='not_started'
         if transport is not None and hasattr(transport,'later'):
             transport.later(0,lambda:reconcile_restore_chats(bot,uid));audit='scheduled'
+        bot.LOG.info('RESTORE complete source=%s target=%s modules=%s records=%s reminder_confirmed=%s',source_chat,cid,committed,restored_records,bool(reminder_result))
         return {'notice':f'Директивно восстановлено локальных модулей: {committed}; чатов: {len({int(f.parent.name[5:]) for f in modules})}. '+(f'Перенос {source_chat} → {cid}. Старые связи с сообщениями отключены; пропущено маршрутов: {migration_report["skipped_routes"]}, отключено неизвестных: {migration_report["disabled_routes"]}.' if mapped else 'Исходные ID сохранены.')+(' Напоминания заменены; облачное сохранение ещё не подтверждено.' if reminder_result else ' '+reminder_error if reminder_error else ' Напоминалка не изменена.')+(' Локальная резервная копия сохранена.' if backup_path else '')+mini_recovery.snapshot_notice(state), 'mega_snapshot':state,'modules':committed,'records':restored_records,'chat_count':len({int(f.parent.name[5:]) for f in modules}),'restored_chat_rows':restored_chat_rows,'reminder_chats':rem,'reminder_status':'restored' if reminder_result else 'unconfirmed' if reminder_error else 'not_restored' if rem else 'not_in_archive','reminder_records':reminder_result['records'] if reminder_result else None,'reminder_targets':reminder_result['targets'] if reminder_result else None,'selected_chat':str(cid) if selected_only else None,'source_chat':str(source_chat) if selected_only else None,'migration_report':migration_report,'chat_audit_status':audit,'backup_sent':backup_sent,'backup_saved':bool(backup_path),'backup_name':backup_path.name if backup_path else ''}
     except Exception as exc:
-        if committed:
-            # Per-module commits are not crash-atomic across separate WAL files.
-            # Do not claim success after a partial commit; retain pre-restore ZIP.
+        # No retry after a commit attempt, even if its acknowledgement failed.
+        # Before any commit, rollbacks have run in ExitStack; keep verified upload
+        # and signed ticket for correction/retry until the existing expiry.
+        bot.LOG.warning('RESTORE failed source=%s target=%s phase=%s module=%s committed=%s commit_started=%s type=%s',source_chat,cid,phase,current_module,committed,commit_started,type(exc).__name__)
+        if not commit_started and (claimed/'upload.zip').is_file():
+            shutil.rmtree(claimed/'verified_all',ignore_errors=True)
+            shutil.rmtree(claimed/'mapped_reminders',ignore_errors=True)
+            try:
+                claimed.rename(stage);retry_stage=True
+            except OSError:pass
+        context={'source':source_chat,'target':cid,'phase':phase,'module':current_module,'committed':committed,'commit_started':commit_started,'retry_archive':retry_stage}
+        if commit_started:
             bot.MEGA.mark_dirty()
-            raise ValueError(f'Восстановление прервано после {committed} модулей. Локальная копия для отката: {backup_path.name if backup_path else "не требовалась"}. Причина: {str(exc)[:100]}') from exc
+            error=ValueError(f'Замена прервана; подтверждено модулей: {committed}. Проверьте данные. Копия для отката: {backup_path.name if backup_path else "не требовалась"}.')
+            error.restore_context=context
+            raise error from exc
+        exc.restore_context=context
         raise
     finally:
-        shutil.rmtree(claimed,ignore_errors=True)
+        if not retry_stage:shutil.rmtree(claimed,ignore_errors=True)
         with bot.RESTORE_MUTEX:
             bot.RESTORE_BUSY.discard(cid);bot.RESTORE_ACTIVE_JOBS.pop(cid,None)
 
@@ -1467,9 +1496,20 @@ async def dispatch(bot,request,heavy=None):
         slow=isinstance(payload,dict) and payload.get('action') in ('chat_audit','chat_reconcile','export','restore_apply','restore_prepare','restore_direct','restore_direct_selected','legacy_restore_apply','google_report','google_check','google_period','google_repair')
         result=await (heavy.run(data,bot,uid,payload,verified_start) if heavy and slow else asyncio.to_thread(data,bot,uid,payload,verified_start))
         return web.json_response(result,headers=headers)
-    except PermissionError as exc:return web.json_response({'error':str(exc)},status=403,headers=headers)
-    except (ValueError,TypeError,KeyError,OverflowError) as exc:return web.json_response({'error':str(exc)[:180] if isinstance(exc,ValueError) else 'Некорректный запрос или параметры.'},status=400,headers=headers)
-    except RuntimeError:return web.json_response({'error':'База временно недоступна. Повторите позже.'},status=503,headers=headers)
-    except Exception:
+    except Exception as exc:
+        context=getattr(exc,'restore_context',None)
+        if context:
+            labels={'verify_archive':'Проверка ZIP','prepare_reminders':'Подготовка напоминаний','reminder_preflight':'Проверка сервера напоминаний','prepare_local':'Проверка схемы SQLite','backup_destination':'Резервная копия назначения','replace_local':'Замена строк SQLite','commit_local':'Запись модулей','after_commit':'Действия после записи'}
+            phase=labels.get(context['phase'],context['phase'])
+            if context['module']:phase+=' / '+context['module']
+            reason=str(exc)[:180] if isinstance(exc,(ValueError,RuntimeError,PermissionError)) else type(exc).__name__
+            if not isinstance(exc,(ValueError,RuntimeError,PermissionError)):bot.LOG.exception('Mini App restore failed')
+            state='Подтверждено модулей: '+str(context['committed'])+'. Проверьте данные перед повтором.' if context['commit_started'] else 'Бизнес-модули назначения не заменены.'
+            retry=' ZIP сохранён до истечения проверки.' if context['retry_archive'] else ''
+            error=f"{context['source']} → {context['target']}. {phase}: {reason}. {state}{retry}"
+            return web.json_response({'error':error,'restore':context},status=400 if isinstance(exc,(ValueError,PermissionError)) else 503,headers=headers)
+        if isinstance(exc,PermissionError):return web.json_response({'error':str(exc)},status=403,headers=headers)
+        if isinstance(exc,(ValueError,TypeError,KeyError,OverflowError)):return web.json_response({'error':str(exc)[:180] if isinstance(exc,ValueError) else 'Некорректный запрос или параметры.'},status=400,headers=headers)
+        if isinstance(exc,RuntimeError):return web.json_response({'error':'База временно недоступна. Повторите позже.'},status=503,headers=headers)
         bot.LOG.exception('Mini App request failed')
         return web.json_response({'error':'Запрос не подтверждён. Проверьте данные перед повтором.'},status=503,headers=headers)
