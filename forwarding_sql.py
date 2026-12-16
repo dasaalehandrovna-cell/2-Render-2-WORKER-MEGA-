@@ -167,6 +167,8 @@ class ForwardStore:
         On a temporary SQLite lock propagate failure for Telegram retry; never drop a route.
         """
         src=int(src)
+        disabled=self._disabled()
+        if src in disabled:return []
         path=self._path(src)
         if not path.is_file():return []
         try:
@@ -177,13 +179,15 @@ class ForwardStore:
         except sqlite3.OperationalError as exc:
             if 'no such table: routes' in str(exc).lower():return []
             raise
-        return rows
+        return [r for r in rows if int(r['dest_chat']) not in disabled]
 
     def routes(self,src):
+        disabled=self._disabled()
+        if int(src) in disabled:return []
         with self.connection(src) as db:
             rows=[dict(r) for r in db.execute('''SELECT dest_chat,normal_enabled,finance_enabled
                 FROM routes WHERE normal_enabled=1 OR finance_enabled=1 ORDER BY dest_chat''')]
-        return rows
+        return [r for r in rows if int(r['dest_chat']) not in disabled]
 
     def clear_pair(self,a,b):
         a,b=int(a),int(b)
@@ -421,6 +425,8 @@ class ForwardStore:
         for cid in self._discovered_historical:
             if cid not in result:
                 result[cid]={'chat_id':cid,'title':f'Чат {cid} (архив)', 'chat_type':'historical'}
+        for cid in disabled:
+            if cid in result:result[cid]['chat_type']='inactive'
         # Keep owner after groups, as in the original lower-menu ordering.
         owner=result.pop(self.owner_id,None)
         result_rows=sorted(result.values(),key=lambda r:(r['title'].casefold(),int(r['chat_id'])))
@@ -667,7 +673,9 @@ class ForwardEngine:
         cid=int(msg['chat']['id']);mid=int(msg['message_id'])
         if routes is None:routes=self.rules.routes(cid)
         txs=as_transactions(tx)
-        targets=[r for r in routes if r['normal_enabled'] or ((r['finance_enabled'] or r.get('finance_mirror')) and txs)]
+        disabled=self.rules._disabled()
+        if cid in disabled:return False
+        targets=[r for r in routes if int(r['dest_chat']) not in disabled and (r['normal_enabled'] or ((r['finance_enabled'] or r.get('finance_mirror')) and txs))]
         if not targets:return False
         if not capacity_available():raise RuntimeError('Forwarding resource pressure; retry webhook')
         # Only genuine Telegram media groups require a coalescing window.
@@ -721,6 +729,9 @@ class ForwardEngine:
         targets={int(t['dest_chat']):t for msg,tx,day,rt,cb in items for t in rt}
         ok_by_mid={int(msg['message_id']):True for msg,*_ in items}
         for dst,rule in targets.items():
+            if src in self.rules._disabled() or dst in self.rules._disabled():
+                for msg,*_ in items:ok_by_mid[int(msg['message_id'])]=False
+                continue
             batch=[item for item in items if any(int(t['dest_chat'])==dst for t in item[3])]
             if not batch:continue
             if len(batch)<2:
@@ -790,6 +801,7 @@ class ForwardEngine:
 
     def deliver(self,msg,rule,tx=None,day=''):
         cid=int(msg['chat']['id']);mid=int(msg['message_id']);dst=int(rule['dest_chat'])
+        if cid in self.rules._disabled() or dst in self.rules._disabled():return False
         txs=as_transactions(tx)
         finflag=bool(rule['finance_enabled'] and txs)
         row=self.rules.claim(cid,mid,dst,bool(rule['finance_enabled']),canonical_finance_text(txs) if finflag else '',day)
@@ -859,11 +871,12 @@ class ForwardEngine:
     def retry_errors(self,src,limit=20,dst=None):
         rows=(self.rules.undelivered(src,limit)+self.rules.pending_finance(src,limit))
         if dst is not None:rows=[r for r in rows if int(r['dest_chat'])==int(dst)]
-        rows=rows[:limit]
+        rows=[r for r in rows if int(src) not in self.rules._disabled() and int(r['dest_chat']) not in self.rules._disabled()][:limit]
         if not rows or not capacity_available():return 0
         def work():
             for r in rows:
                 mid,dst=int(r['source_message']),int(r['dest_chat'])
+                if int(src) in self.rules._disabled() or dst in self.rules._disabled():continue
                 was_sent=r['status']=='sent'
                 if not was_sent and not self.rules.retry_failed(src,mid,dst):continue
                 try:

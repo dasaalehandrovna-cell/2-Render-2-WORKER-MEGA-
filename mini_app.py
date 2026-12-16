@@ -59,6 +59,7 @@ def base_manager(bot,uid,cid):
 
 
 def access_role(bot,uid,cid):
+    if cid<0 and cid in bot.system_routes()._disabled():return None
     if base_manager(bot,uid,cid):return 'owner'
     if cid>=0 or not hasattr(bot,'tenant_directory'):return None
     from tenant_auth import group_role
@@ -192,7 +193,7 @@ def audit_known_chats(bot,uid,payload):
         try:gid=int(path.name[5:])
         except ValueError:continue
         if gid<0 and path.is_dir():known.setdefault(gid,{'chat_id':gid,'title':f'Группа {gid}','chat_type':'historical'})
-    items=sorted(known.values(),key=lambda r:(int(r['chat_id'])>0,str(r['title']).casefold(),int(r['chat_id'])))
+    items=sorted((r for r in known.values() if payload.get('_include_inactive') is True or r['chat_type']!='inactive'),key=lambda r:(int(r['chat_id'])>0,str(r['title']).casefold(),int(r['chat_id'])))
     # Bounded sequential calls, one page per explicit click; do not cache or
     # infer removal from network failures or inaccessible private dialogs.
     batch=items[page*5:(page+1)*5];rows=[]
@@ -216,8 +217,45 @@ def audit_known_chats(bot,uid,payload):
             # 429 and network errors are inconclusive.
             msg=str(exc).lower();code=getattr(exc,'code',0)
             if cid<0 and code==403 and ('kicked' in msg or 'not a member' in msg or 'not a participant' in msg):state='absent'
-        rows.append({'id':str(cid),'title':title,'kind':'group' if cid<0 else 'private','status':state,'member_status':member,'can_pin':pin,'available_in_app':bool(allowed(bot,uid,cid))})
+        rows.append({'id':str(cid),'title':title,'kind':'group' if cid<0 else 'private','chat_type':r.get('chat_type','historical'),'status':state,'member_status':member,'can_pin':pin,'available_in_app':bool(allowed(bot,uid,cid))})
     return {'rows':rows,'page':page,'total':len(items),'more':(page+1)*5<len(items)}
+
+
+def archived_chats(bot,uid):
+    if not is_owner(bot,uid):raise PermissionError('Только владелец системы.')
+    accounts=bot.system_owner_ids() if hasattr(bot,'system_owner_ids') else {uid}
+    rows={int(r['chat_id']):r for account in accounts for r in bot.tenant_rules(account).known_chats() if r['chat_type']=='inactive'}
+    return {'rows':[{'id':str(cid),'title':str(r['title'])[:160]} for cid,r in sorted(rows.items()) if cid<0]}
+
+
+def reconcile_restore_chats(bot,uid):
+    """Telegram checks in HEAVY; preserve data and route flags, suspend only confirmed absences."""
+    rules=bot.system_routes()
+    try:
+        page=0;archived=0;unknown=0
+        while True:
+            result=audit_known_chats(bot,uid,{'page':page,'_include_inactive':True})
+            for row in result['rows']:
+                cid=int(row['id'])
+                if cid>=0:continue
+                if row['status']=='unknown':unknown+=1
+                if row['status']!='absent':continue
+                owner=bot.chat_owner(cid)
+                kind=row.get('chat_type');kind=kind if kind in ('group','supergroup') else 'supergroup'
+                rules.catalog_seen(cid,row['title'],kind,status='left')
+                rules.suspend(cid)
+                if owner:
+                    own=bot.tenant_rules(owner)
+                    own.observe(cid,row['title'],kind,status='left',source='membership')
+                    own.suspend(cid)
+                archived+=1
+            if not result['more']:break
+            page+=1
+        if archived:bot.MEGA.mark_dirty()
+        return {'archived':archived,'unknown':unknown}
+    except Exception:
+        bot.LOG.exception('Post restore chat audit failed')
+        return {'archived':None,'unknown':None}
 
 
 def _data(bot,uid,payload,verified_start=""):
@@ -227,7 +265,11 @@ def _data(bot,uid,payload,verified_start=""):
     if not rules.account_started() and rules.remember(uid,str(uid),'private'):bot.MEGA.mark_dirty()
     if not allowed(bot,uid,uid):raise PermissionError('Нет доступа к аккаунту.')
     if action=='chat_audit':
-        return audit_known_chats(bot,uid,payload)
+        return audit_known_chats(bot,uid,{'page':payload.get('page',0)})
+    if action=='chat_archive':return archived_chats(bot,uid)
+    if action=='chat_reconcile':
+        if not is_owner(bot,uid):raise PermissionError('Только владелец системы.')
+        return reconcile_restore_chats(bot,uid)
     if action=='chats':
         target=mini_group.launch_target(bot,uid,verified_start)
         chats=[{'id':str(uid),'title':'Личный чат','role':'owner'}]
@@ -241,7 +283,7 @@ def _data(bot,uid,payload,verified_start=""):
             for path in Path(bot.STORE.root).glob('chat_-*/forwarding.sqlite3'):
                 try:gid=int(path.parent.name[5:])
                 except ValueError:continue
-                if str(gid) in seen or not group_role(bot.tenant_directory(),gid,uid):continue
+                if gid in bot.system_routes()._disabled() or str(gid) in seen or not group_role(bot.tenant_directory(),gid,uid):continue
                 role=access_role(bot,uid,gid)
                 if not role:continue
                 rules=bot.chat_rules(gid)
@@ -450,6 +492,29 @@ def reminder_api(bot,uid,cid,p):
     return result
 
 
+def restore_reminders_remote(bot,uid,cid,source,*,apply):
+    """Owner-authorized, physical chat scope; the separate dispatcher key selects the process."""
+    import reminder_bridge as bridge
+    import urllib.request, urllib.error
+    if not bridge.configured():raise ValueError('Напоминалка не настроена. Замена напоминаний невозможна.')
+    data=json.loads(source.read_text(encoding='utf8'))
+    if data.get('chat_id')!=cid:raise ValueError('Другой ID напоминаний в архиве.')
+    allowed={x['id'] for x in bridge.target_scope(bot,cid,uid)}|{cid}
+    # Keep previously archived recipients in the saved schedule; dispatcher still blocks delivery.
+    allowed.update(int(x['id']) for x in archived_chats(bot,uid)['rows'])
+    body={'chat':cid,'user':uid,'action':'reminder_restore_apply' if apply else 'reminder_restore_check','targets_allowed':sorted(allowed),'events':data['events']}
+    wire=json.dumps(body,ensure_ascii=False,separators=(',',':')).encode()
+    if len(wire)>2*1024*1024:raise ValueError('Напоминания превышают 2 МБ: нужен офлайн-комплект.')
+    req=urllib.request.Request(bridge.URL+'/v1/web-reminder',data=wire,headers={'Content-Type':'application/json','Authorization':'Bearer '+bridge.KEY},method='POST')
+    try:
+        with urllib.request.urlopen(req,timeout=20) as response:result=json.load(response)
+    except urllib.error.HTTPError as exc:
+        raise ValueError('Napominalka не подтвердила восстановление (HTTP '+str(exc.code)+'). Проверьте версию 2.7.66, область чата и получателей.') from None
+    except (OSError,ValueError) as exc:raise RuntimeError('Связь с Napominalka не подтверждена.') from None
+    if not isinstance(result,dict) or not result.get('ok') or result.get('chat')!=cid or result.get('mode')!='auto' or result.get('restore_version')!=1:raise RuntimeError('Napominalka не подтвердила ID и контур.')
+    return result
+
+
 def google_extra(bot,cid,uid,action,p):
     import google_menu as gm
     if cid!=uid:raise PermissionError('Google доступен в личном чате.')
@@ -623,11 +688,12 @@ def restore_preview(bot,uid,cid,token,source):
         digest=bot._file_sha256(finance) if finance.is_file() else archive_digest;expires=int(time.time())+bot.STORE.timers(cid)['restore']
         # Original compact archive remains staged only until confirmation or expiration.
         finance_exists=finance.is_file()
+        selected_reminders_present=(out/'reminders'/f'chat_{cid}.json').is_file()
         if finance_exists:finance.rename(stage/'finance.sqlite3')
         shutil.rmtree(out)
         ticket=_signed(bot,b'MiniRestore',[uid,cid,scope_id(bot,cid),token,digest,expires,eligible])
         full_ticket=_signed(bot,b'MiniRestoreFull',[uid,cid,scope_id(bot,cid),token,archive_digest,expires])
-        return {'token':token,'digest':digest,'expires':expires,'ticket':ticket,'eligible':eligible,'records':records,'modules':count,'archive_digest':archive_digest,'full_ticket':full_ticket,'direct_allowed':direct,'selected_allowed':bool(direct and finance_exists and scope_id(bot,cid)==cid and not (hasattr(bot,'shared_peer') and bot.shared_peer() and cid==bot.OWNER_ID)),'selected_records':selected_records,'selected_modules':selected_modules,'archive_chats':archive_chats,'sqlite_modules':sqlite_modules,'reminder_chats':reminder_chats,'chat_count':len(ids),'chat_ids':[str(i) for i in ids] if direct else [],'notice':('Архив проверен. Владелец системы может строго заменить локальные модули всех чатов архива.' if direct else 'Архив проверен. Можно подготовить полный комплект для остановленных серверов.')}
+        return {'token':token,'digest':digest,'expires':expires,'ticket':ticket,'eligible':eligible,'records':records,'modules':count,'archive_digest':archive_digest,'full_ticket':full_ticket,'direct_allowed':direct,'selected_allowed':bool(direct and finance_exists and scope_id(bot,cid)==cid and not (hasattr(bot,'shared_peer') and bot.shared_peer() and cid==bot.OWNER_ID)),'selected_records':selected_records,'selected_modules':selected_modules,'selected_chat':str(cid),'selected_reminders_present':selected_reminders_present,'archive_chats':archive_chats,'sqlite_modules':sqlite_modules,'reminder_chats':reminder_chats,'chat_count':len(ids),'chat_ids':[str(i) for i in ids] if direct else [],'notice':('Архив проверен. Владелец системы может строго заменить локальные модули всех чатов архива.' if direct else 'Архив проверен. Можно подготовить полный комплект для остановленных серверов.')}
 
     except BaseException:
         shutil.rmtree(stage,ignore_errors=True);raise
@@ -795,7 +861,7 @@ def directive_restore(bot,uid,cid,stage,digest,token,*,selected_only=False):
     """Administrator-confirmed, scoped replacement of local business tables.
 
     Original physical chat IDs are retained. Never install SQL/schema from an
-    upload into live files. The separate reminder server is not modified.
+    upload into live files. For a selected chat only, restore delegated reminders via the authenticated dispatcher.
     All target writes are reserved and validated before the first commit.
     """
     import shutil, zipfile
@@ -822,6 +888,11 @@ def directive_restore(bot,uid,cid,stage,digest,token,*,selected_only=False):
         out=claimed/'verified_all';restore.import_full(source,out)
         if selected_only and (cid not in ids or not (out/f'chat_{cid}'/'finance.sqlite3').is_file()):raise ValueError('В архиве нет финансовой базы выбранного чата. Другой ID не подставляется.')
         modules=sorted((out/f'chat_{cid}').glob('*.sqlite3') if selected_only else out.glob('chat_*/*.sqlite3'))
+        reminder_source=out/'reminders'/f'chat_{cid}.json'
+        reminder_result=None;reminder_error=''
+        if selected_only and reminder_source.is_file():
+            # No remote calls inside a local SQLite transaction. Fail before local writes on unsupported bridge.
+            restore_reminders_remote(bot,uid,cid,reminder_source,apply=False)
         if not modules:raise ValueError('В архиве нет локальных модулей.')
         if len(modules)>100:raise ValueError('Более 100 модулей: используйте полный офлайн-комплект.')
         raw=bot.STORE.physical_storage();rules=bot.system_routes()
@@ -837,7 +908,7 @@ def directive_restore(bot,uid,cid,stage,digest,token,*,selected_only=False):
                 src.execute('PRAGMA trusted_schema=OFF')
                 tables=BUSINESS_TABLES[module]
                 # A single-chat swap must not replace the account-wide chat catalog or settings.
-                if selected_only and module=='forwarding':tables=('routes','deliveries')
+                if selected_only and module=='forwarding':tables=('routes','deliveries','settings')
                 order=([t for t in ('categories','category_keywords','currency_history','ledger') if t in tables]+[t for t in tables if t not in ('categories','category_keywords','currency_history','ledger')]) if module=='finance' else list(tables)
                 columns={}
                 for t in order:
@@ -867,13 +938,18 @@ def directive_restore(bot,uid,cid,stage,digest,token,*,selected_only=False):
                 # settings and Google binding; new group ownership retains its
                 # original archived tenant ID (never remapped to the importer).
                 keep={}
-                if module=='forwarding':
+                if module=='forwarding' and not selected_only:
                     keep=dict(db.execute("SELECT key,value FROM settings WHERE key IN ('additional_owner_id','unified_owner_id','tenant_owner_id','google_spreadsheet_id') OR key LIKE 'unified_actor:%' OR key GLOB 'mini_role:*' OR key GLOB 'mini_view:*' OR key IN ('mini_group:message_id','mini_group:pinned_id')"))
-                for t in reversed(order):db.execute('DELETE FROM '+_ident(t))
+                for t in reversed(order):
+                    if selected_only and module=='forwarding' and t=='settings':
+                        db.execute("DELETE FROM settings WHERE key IN ('finance_mode','forward_bot_messages')")
+                    else:db.execute('DELETE FROM '+_ident(t))
                 for t in order:
                     names=columns[t];n=len(list(db.execute('PRAGMA table_info('+_ident(t)+')')))
                     sql='SELECT '+names+' FROM '+_ident(t)
-                    if module=='forwarding' and t=='settings':
+                    if selected_only and module=='forwarding' and t=='settings':
+                        sql+=" WHERE key IN ('finance_mode','forward_bot_messages')"
+                    elif module=='forwarding' and t=='settings':
                         sql+=" WHERE key NOT IN ('additional_owner_id','unified_owner_id','google_spreadsheet_id') AND key NOT LIKE 'unified_actor:%' AND key NOT GLOB 'mini_role:*' AND key NOT GLOB 'mini_view:*' AND key NOT IN ('mini_group:message_id','mini_group:pinned_id')"
                     db.executemany('INSERT INTO '+_ident(t)+'('+names+') VALUES('+','.join('?' for _ in range(n))+')',src.execute(sql))
                 if keep:db.executemany('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',keep.items())
@@ -898,7 +974,16 @@ def directive_restore(bot,uid,cid,stage,digest,token,*,selected_only=False):
         import mini_recovery
         state=mini_recovery.request_snapshot(bot,[f.relative_to(out).as_posix() for f in modules])
         rem=len(list(out.glob(f'reminders/chat_{cid}.json' if selected_only else 'reminders/chat_*.json')))
-        return {'notice':f'Директивно восстановлено модулей: {committed}; чатов: {len({int(f.parent.name[5:]) for f in modules})}. Исходные ID сохранены. Напоминалка не изменена.'+(' Локальная резервная копия сохранена.' if backup_path else '')+mini_recovery.snapshot_notice(state), 'mega_snapshot':state,'modules':committed,'records':restored_records,'chat_count':len({int(f.parent.name[5:]) for f in modules}),'restored_chat_rows':restored_chat_rows,'reminder_chats':rem,'backup_sent':backup_sent,'backup_saved':bool(backup_path),'backup_name':backup_path.name if backup_path else ''}
+        if selected_only and rem:
+            try:reminder_result=restore_reminders_remote(bot,uid,cid,reminder_source,apply=True)
+            except Exception as exc:
+                bot.LOG.warning('Reminder restore not confirmed for chat %s: %s',cid,type(exc).__name__)
+                reminder_error='Локальные базы заменены; замена напоминаний НЕ подтверждена. Проверьте список перед повтором.'
+        transport=getattr(bot.TG,'transport',None)
+        audit='not_started'
+        if transport is not None and hasattr(transport,'later'):
+            transport.later(0,lambda:reconcile_restore_chats(bot,uid));audit='scheduled'
+        return {'notice':f'Директивно восстановлено локальных модулей: {committed}; чатов: {len({int(f.parent.name[5:]) for f in modules})}. Исходные ID сохранены.'+(' Напоминания заменены; облачное сохранение ещё не подтверждено.' if reminder_result else ' '+reminder_error if reminder_error else ' Напоминалка не изменена.')+(' Локальная резервная копия сохранена.' if backup_path else '')+mini_recovery.snapshot_notice(state), 'mega_snapshot':state,'modules':committed,'records':restored_records,'chat_count':len({int(f.parent.name[5:]) for f in modules}),'restored_chat_rows':restored_chat_rows,'reminder_chats':rem,'reminder_status':'restored' if reminder_result else 'unconfirmed' if reminder_error else 'not_restored' if rem else 'not_in_archive','reminder_records':reminder_result['records'] if reminder_result else None,'reminder_targets':reminder_result['targets'] if reminder_result else None,'selected_chat':str(cid) if selected_only else None,'chat_audit_status':audit,'backup_sent':backup_sent,'backup_saved':bool(backup_path),'backup_name':backup_path.name if backup_path else ''}
     except Exception as exc:
         if committed:
             # Per-module commits are not crash-atomic across separate WAL files.
@@ -1361,7 +1446,7 @@ async def dispatch(bot,request,heavy=None):
                 with bot.RESTORE_MUTEX:_UPLOAD_CHECKS.discard(upload_key)
         if request.content_type!='application/json' or request.content_length is None or not 0<request.content_length<=16384:raise ValueError('Некорректный запрос')
         payload=await request.json()
-        slow=isinstance(payload,dict) and payload.get('action') in ('chat_audit','export','restore_apply','restore_prepare','restore_direct','restore_direct_selected','legacy_restore_apply','google_report','google_check','google_period','google_repair')
+        slow=isinstance(payload,dict) and payload.get('action') in ('chat_audit','chat_reconcile','export','restore_apply','restore_prepare','restore_direct','restore_direct_selected','legacy_restore_apply','google_report','google_check','google_period','google_repair')
         result=await (heavy.run(data,bot,uid,payload,verified_start) if heavy and slow else asyncio.to_thread(data,bot,uid,payload,verified_start))
         return web.json_response(result,headers=headers)
     except PermissionError as exc:return web.json_response({'error':str(exc)},status=403,headers=headers)

@@ -185,6 +185,7 @@ def effect(bot,payload,*,interactive=False,generation=None):
     if not method or not isinstance(params,dict) or payload.get('files'):raise ValueError('Unsupported reminder effect')
     allowed={'chat_id','text','message_id','reply_markup','reply_to_message_id'}
     if set(params)-allowed or type(params.get('chat_id')) is not int or not params['chat_id']:raise ValueError('Invalid reminder parameters')
+    if params['chat_id']<0 and params['chat_id'] in bot.system_routes()._disabled():raise ValueError('Archived chat')
     if name in ('edit_message_text','delete_message') and (type(params.get('message_id')) is not int or params['message_id']<=0):raise ValueError('Invalid message id')
     if name!='delete_message' and (not isinstance(params.get('text'),str) or not params['text'].strip() or len(params['text'])>4096):raise ValueError('Invalid text')
     if params.get('reply_markup') is None:params={k:v for k,v in params.items() if k!='reply_markup'}
