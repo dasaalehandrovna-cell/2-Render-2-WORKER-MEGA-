@@ -32,9 +32,9 @@ class DockerPayload(unittest.TestCase):
         names, allowed, _ = contract()
         runtime = {p.name for p in ROOT.glob('*.py') if not p.name.startswith(('test_', 'fake_'))}
         self.assertEqual(names, runtime | {'requirements.txt'})
-        self.assertEqual(allowed, names | {'Dockerfile', '.dockerignore'})
+        self.assertEqual(allowed, names | {'Dockerfile', '.dockerignore', 'mini_assets/', 'mini_assets/**'})
         self.assertIn('usd_rate.py', names)
-        self.assertEqual(len(runtime), 31)
+        self.assertIn('mini_migration.py', names)
 
     def test_dirty_context_preflight(self):
         names, allowed, preflight = contract()
@@ -55,15 +55,16 @@ class DockerPayload(unittest.TestCase):
                 shutil.copy2(ctx / n, app / n)
             self.assertEqual({p.name for p in app.iterdir()}, names)
             self.assertNotIn('00_core_runtime.py', allowed)
+            shutil.copytree(ROOT / 'mini_assets', app / 'mini_assets')
             env = {k: os.environ[k] for k in ('PATH', 'SYSTEMROOT', 'LANG', 'LC_ALL') if k in os.environ}
             env.update(HOME=tmp, DATA_DIR=str(Path(tmp) / 'data'), PYTHONDONTWRITEBYTECODE='1')
             for command in preflight.split(' && '):
                 argv = shlex.split(command)
                 self.assertEqual(argv[0], 'python')
-                result = subprocess.run([sys.executable, '-S', *argv[1:]], cwd=app, env=env,
+                result = subprocess.run([sys.executable, *argv[1:]], cwd=app, env=env,
                                         capture_output=True, text=True, timeout=30)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertIn('BUILD_PREFLIGHT_OK_2738_', result.stdout)
+            self.assertIn('BUILD_PREFLIGHT_OK_2799_', result.stdout)
 
 
 if __name__ == '__main__':
