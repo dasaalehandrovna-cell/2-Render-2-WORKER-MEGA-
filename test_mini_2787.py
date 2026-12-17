@@ -55,7 +55,7 @@ def test_grant_revoke_and_membership(shared):
     api(U,'role_set',user_id=str(OTHER),role='operator',expected='viewer')
     api(ADMIN,'role_set',user_id=str(OTHER),role='',expected='operator')
     with pytest.raises(PermissionError):api(OTHER,'day')
-    api(U,'role_set',user_id=str(OTHER),role='viewer',expected='')
+    api(U,'role_set',user_id=str(OTHER),role='viewer',expected='blocked')
     bot.handle_account_membership({'chat':{'id':G,'type':'supergroup'},'new_chat_member':{'user':{'id':OTHER},'status':'left'}})
     assert group_role(bot.tenant_directory(),G,OTHER) is None
     with pytest.raises(PermissionError):api(OTHER,'day')

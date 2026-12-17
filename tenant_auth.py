@@ -72,7 +72,7 @@ class TenantDirectory:
 
 # Mini App access grants live in the same per-group journalled settings module.
 # No grants for private chats, no implicit grant to Telegram group administrators.
-GROUP_ROLES=frozenset(('admin','accountant','operator','viewer'))
+GROUP_ROLES=frozenset(('admin','accountant','operator','viewer','blocked'))
 ROLE_PREFIX='mini_role:'
 
 def group_roles(directory,cid):
@@ -94,6 +94,15 @@ def group_role(directory,cid,uid):
             row=db.execute('SELECT value FROM settings WHERE key=?',(ROLE_PREFIX+str(int(uid)),)).fetchone()
             return row[0] if row and row[0] in GROUP_ROLES else None
     except sqlite3.Error:return None
+
+def known_group_member(directory,cid,uid):
+    path=directory._file(cid)
+    if not path.is_file():return False
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True,timeout=1)) as db:
+            return bool(db.execute('SELECT 1 FROM settings WHERE key=?',('mini_member:'+str(int(uid)),)).fetchone())
+    except sqlite3.Error:return False
+
 
 def set_group_role(rules,cid,uid,role,*,expected=None,actor=None):
     if int(cid)>=0 or not 0<int(uid)<2**52 or role not in GROUP_ROLES|{''}:raise ValueError('Некорректная роль или ID')

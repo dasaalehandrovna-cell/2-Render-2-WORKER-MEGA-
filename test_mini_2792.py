@@ -23,7 +23,7 @@ def test_calendar_current_currency_and_all(shared):
     s,_,_=shared
     s.add_transaction(G,'usd','2026-12-02',Transaction(12345,'USD','exact',False),0)
     s.add_transaction(G,'nov','2026-11-30',Transaction(1,'ARS','nov',False),0)
-    assert api(VIEW,'calendar_days',month='2026-12')=={'month':'2026-12','days':['2026-12-02',DAY],'currency_days':[DAY]}
+    assert api(VIEW,'calendar_days',month='2026-12')=={'month':'2026-12','days':['2026-12-02',DAY],'currency_days':[DAY],'activity':{DAY:'expense'}}
     assert api(VIEW,'calendar_days',month='2026-12',currency='USD')['currency_days']==['2026-12-02']
     with pytest.raises(ValueError):api(VIEW,'calendar_days',month='2026-13')
     with pytest.raises(PermissionError):api(OTHER,'calendar_days',month='2026-12')

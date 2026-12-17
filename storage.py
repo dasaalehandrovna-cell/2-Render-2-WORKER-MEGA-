@@ -1039,6 +1039,13 @@ class Storage:
                 (start,end,currency) if currency is not None else (start,end))}
         finally:db.close()
 
+    def calendar_activity(self,cid,month,currency):
+        year,mo=map(int,month.split('-'))
+        start=month+'-01';end=f'{year+1:04d}-01-01' if mo==12 else f'{year:04d}-{mo+1:02d}-01'
+        with closing(self.connect(cid)) as db:
+            rows=list(db.execute("SELECT day_key, MAX(currency=?), MAX(currency=? AND amount_minor<0), MAX(currency=? AND amount_minor>0) FROM ledger WHERE day_key>=? AND day_key<? GROUP BY day_key ORDER BY day_key",(currency,currency,currency,start,end)))
+        return {'days':[r[0] for r in rows],'currency_days':[r[0] for r in rows if r[1]],'activity':{r[0]:('both' if r[2] and r[3] else 'expense' if r[2] else 'income' if r[3] else 'zero') for r in rows if r[1]}}
+
     def entries(self,cid,day,currency,page=0,category_id=None,limit=7,ascending=False,*,anchor=None):
         with closing(self.connect(cid)) as db:
             clauses=['l.day_key=?','l.currency=?']; args=[day,currency]

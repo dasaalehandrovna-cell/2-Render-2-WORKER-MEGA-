@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mini_app 2.7.108 — independent Mini App edition."""
+"""Mini_app 2.7.109 — independent Mini App edition."""
 import asyncio
 import csv
 import hashlib
@@ -3234,7 +3234,7 @@ def handle_edited_message(msg):
     if not _telegram_relay_payload(msg) and (_routing_control(text) or text in OWNER_SCOPE_BUTTONS):return
     if human and kind in ('group','supergroup'):
         from tenant_auth import group_role
-        if group_role(tenant_directory(),cid,uid)=='viewer':return
+        if group_role(tenant_directory(),cid,uid) in ('viewer','blocked'):return
     if not can_finance:
         if not _mini_bot_route_allowed(cid,msg):return
         rules=system_routes()
@@ -3450,6 +3450,7 @@ def handle_account_membership(event):
     target_id=int(target.get('id') or 0);status=member.get('status')
     active=status in ('creator','administrator','member') or (status=='restricted' and member.get('is_member'))
     from tenant_auth import remember_group_member
+    mini_group.invalidate_member(__import__(__name__),cid,target_id)
     if OWNER_ID and remember_group_member(system_routes(),cid,target,active=active):MEGA.mark_dirty()
     if not controlling:
         if not system_group_access(cid):return False
@@ -3457,7 +3458,7 @@ def handle_account_membership(event):
     if target_id!=controlling:
         if status in ('left','kicked') or (status=='restricted' and not (event.get('new_chat_member') or {}).get('is_member')):
             from tenant_auth import group_role,set_group_role
-            if group_role(tenant_directory(),cid,target_id):
+            if group_role(tenant_directory(),cid,target_id) in ('admin','accountant','operator','viewer'):
                 set_group_role(tenant_rules(controlling),cid,target_id,'');MEGA.mark_dirty();return True
         return False
     rules=tenant_rules(controlling)
@@ -3551,8 +3552,8 @@ def mini_group_finance_allowed(cid,uid,kind):
     if can_manage(cid,uid,kind):return True
     from tenant_auth import group_role
     role=group_role(tenant_directory(),cid,uid)
-    if role=='viewer':return False
-    return role in ('admin','accountant','operator') or ALLOW_GROUP_FINANCE
+    if role in ('viewer','blocked'):return False
+    return role in ('admin','accountant','operator') or mini_group.flag(__import__(__name__),cid,'auto_operator')
 
 
 def telegram_finance_policy(cid,uid,kind,msg,human):
@@ -3640,6 +3641,7 @@ def _mini_telegram_input(msg):
             if target:
                 STORE.mark_control_input(cid,mid)
                 return restore_menu_action(cid,uid,target,msg.get('reply_to_message'),kind)
+    if human and kind=='private' and not relayed and raw==mini_app.OPEN_LABEL:return mini_app.open_full(__import__(__name__),cid,uid)
     if human and not relayed and raw.startswith('/'):
         if kind=='private' and cmd in ('/start','/app','/help'):
             return mini_app.launch(__import__(__name__),cid,uid)
@@ -3677,7 +3679,7 @@ def _mini_telegram_input(msg):
     if routes and not _mini_bot_route_allowed(cid,msg):routes=[];reason='bot_message_disabled'
     if human and kind in ('group','supergroup'):
         from tenant_auth import group_role
-        if group_role(tenant_directory(),cid,uid)=='viewer':
+        if group_role(tenant_directory(),cid,uid) in ('viewer','blocked'):
             # A viewer cannot create financial copies, but normal forwarding is independent.
             routes=[{**r,'finance_enabled':0,'finance_mirror':0} for r in routes if r.get('normal_enabled')]
             if not routes:reason='viewer_finance_only'
@@ -3724,6 +3726,10 @@ def _handle_update(update):
         return
     msg=update.get('message') or update.get('channel_post')
     if msg and 'users_shared' in msg:return mini_app.receive_member_pick(__import__(__name__),msg)
+    if msg and 'web_app_data' in msg:
+        sender=msg.get('from') or {};cid=(msg.get('chat') or {}).get('id')
+        if type(cid) is int and cid>0 and cid==sender.get('id') and not sender.get('is_bot') and (msg.get('chat') or {}).get('type')=='private' and (msg.get('web_app_data') or {}).get('data')=='mini_open':return mini_app.launch(__import__(__name__),cid,cid)
+        return
     if msg:return _mini_telegram_input(msg)
     edited=update.get('edited_message') or update.get('edited_channel_post')
     if edited:return _in_owner_scope(handle_edited_message)(edited)
@@ -3778,7 +3784,7 @@ def _boot_diagnostic(update):
         text=render_memory.view(MEGA.transport,cache_counts={"Панели чатов":len(PANEL_UI.states),"Контексты владельцев":len(_TENANT_CONTEXTS),"Сессии Google":len(google_auto.SESSIONS)+len(google_auto.ALL_SESSIONS)+len(google_technical.SESSIONS),"Кэш папок MEGA":len(MEGA.browser_cache)})
     else:
         client=MEGA._rc.status() if MEGA._rc and MEGA.transport=='megacmd' else {}
-        text=(f'⏳ <b>Mini_app 2.7.108 — восстановление</b>\nТранспорт: {escape(MEGA.transport)}\n'
+        text=(f'⏳ <b>Mini_app 2.7.109 — восстановление</b>\nТранспорт: {escape(MEGA.transport)}\n'
               f'Состояние: {escape(str(status["state"]))}\nЭтап MEGAcmd: {escape(str(client.get("stage","—")))}\n'
               f'Время этапа: {client.get("stage_elapsed_s",0)} с\nПопыток входа: {client.get("login_attempts",0)}\n'
               f'Причина: {escape(str(status["reason"] or "—"))}\nФинансовые изменения пока не принимаются.\n'
@@ -3798,7 +3804,7 @@ class Handler(BaseHTTPRequestHandler):
     def _health(self,with_body):
         if self.path not in {'/health','/','/keepalive'}:
             self.send_error(404);return
-        body=json.dumps({'ok':True,'service':'pereprava-finance','version':'2.7.108','edition':BUILD_NAME,
+        body=json.dumps({'ok':True,'service':'pereprava-finance','version':'2.7.109','edition':BUILD_NAME,
                          'callback_performance':fast_engine.callback_stats(),'google_performance':google_menu.gs.latency_stats(),'restore_ready':BOOT_READY.is_set(),'mega_ready':bool(MEGA.enabled and BOOT_RECOVERY_STATUS['state']=='ready' and MEGA._worker and MEGA._worker.is_alive()),'mega_last_confirmed':int(max(MEGA.last_critical_ok,MEGA.last_full_uploaded)),'mega_last_error':bool(MEGA.last_snapshot_error or MEGA.setup_problem),'mega_restore_snapshot_pending':bool(MEGA.pending_restore()),'mega_setup_problem':MEGA.setup_problem,'recovery_state':BOOT_RECOVERY_STATUS['state'],
                          'recovery_attempt':BOOT_RECOVERY_STATUS['attempt'],'recovery_reason':BOOT_RECOVERY_STATUS['reason'],
                          'recovery_retry_seconds':BOOT_RECOVERY_STATUS['retry_seconds'],
@@ -3866,7 +3872,7 @@ def notify_owner_ready_once():
     now=datetime.now(TZ).strftime('%Y-%m-%d %H:%M:%S %Z')
     commit=escape((os.getenv('RENDER_GIT_COMMIT') or '').strip()[:12] or '—')
     notice=(f'✅ <b>Бот запущен</b>\n'
-            f'🤖 {BUILD_NAME} · Mini_app 2.7.108\n'
+            f'🤖 {BUILD_NAME} · Mini_app 2.7.109\n'
             f'🧩 Интерфейс: {EDITION_DESCRIPTION}\n'
             f'🌐 Webhook: зарегистрирован\n'
             f'🕒 Старт: {now}\n'

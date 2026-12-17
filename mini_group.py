@@ -5,9 +5,11 @@ import hmac
 import re
 import struct
 import threading
+import time
+from render_memory import Cache
 
 DEFAULTS={'publish':True,'pin':True,'direct':True,'quick_add':True,
-          'public_balance':False,'receipt':False,'telegram_input':True}
+          'public_balance':False,'receipt':False,'telegram_input':True,'auto_operator':True}
 PREFIX='mini_group:'
 _LOCKS=[threading.RLock() for _ in range(32)]
 
@@ -49,19 +51,43 @@ def decode(secret,value):
     except (ValueError,struct.error):raise ValueError('Ссылка группы недействительна. Вызовите /app.') from None
 
 
+_VERIFIED_MEMBER=Cache(1024)
+
+
+def invalidate_member(bot,cid,uid):
+    _VERIFIED_MEMBER.pop((str(bot.STORE.root),int(cid),int(uid)),None)
+
+
 def member(bot,cid,uid):
     try:m=bot.TG.call('getChatMember',{'chat_id':cid,'user_id':uid},timeout=8)
     except Exception:raise RuntimeError('Не удалось проверить членство в группе.') from None
-    return isinstance(m,dict) and (m.get('user') or {}).get('id')==uid and not (m.get('user') or {}).get('is_bot') and (m.get('status') in ('creator','administrator','member') or (m.get('status')=='restricted' and m.get('is_member')))
+    active=isinstance(m,dict) and (m.get('user') or {}).get('id')==uid and not (m.get('user') or {}).get('is_bot') and (m.get('status') in ('creator','administrator','member') or (m.get('status')=='restricted' and m.get('is_member')))
+    _VERIFIED_MEMBER[(str(bot.STORE.root),int(cid),int(uid))]=(time.monotonic()+60,bool(active),(m.get('user') or {}) if active else {})
+    return bool(active)
+
+
+def verified_auto_member(bot,cid,uid):
+    # Only the app's implicit access needs this check. Never call it to accept
+    # a genuine inbound Telegram message; that event already proves the sender.
+    cached=_VERIFIED_MEMBER.get((str(bot.STORE.root),int(cid),int(uid)))
+    if cached and cached[0]>time.monotonic():return cached[1]
+    try:return member(bot,cid,uid)
+    except RuntimeError:return False
 
 
 def launch_target(bot,uid,start):
     import mini_app
     if not isinstance(start,str) or not start.startswith('g_'):return None
     cid,add=decode(bot.BOT_TOKEN,start)
+    if not member(bot,cid,uid):raise PermissionError('Нет доступа к финансовому кабинету группы. Обратитесь к её администратору.')
     role=mini_app.access_role(bot,uid,cid)
-    if not role or not member(bot,cid,uid) or mini_app.access_role(bot,uid,cid)!=role:
-        raise PermissionError('Нет доступа к финансовому кабинету группы. Обратитесь к её администратору.')
+    if not role and bot.chat_rules(cid) and bot.chat_rules(cid).registered(cid) and flag(bot,cid,'auto_operator'):
+        from tenant_auth import group_role,remember_group_member
+        if group_role(bot.tenant_directory(),cid,uid)!='blocked':
+            verified=_VERIFIED_MEMBER.get((str(bot.STORE.root),int(cid),int(uid)))
+            if verified and remember_group_member(bot.chat_rules(cid),cid,verified[2]):bot.MEGA.mark_dirty()
+            role=mini_app.access_role(bot,uid,cid)
+    if not role:raise PermissionError('Нет доступа к финансовому кабинету группы. Обратитесь к её администратору.')
     cfg=settings(bot,cid)
     return {'chat':str(cid),'add':bool(add and cfg['quick_add'] and role!='viewer')}
 

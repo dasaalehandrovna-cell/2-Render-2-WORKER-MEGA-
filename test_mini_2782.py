@@ -43,10 +43,10 @@ def test_user_forward_and_caption_do_not_dispatch_old_menu(local):
 def test_finance_mode_and_group_permissions(local,monkeypatch):
     s,receipt,_=local;rules=bot.tenant_rules(U);rules.remember(U,'private','private')
     rules.set_setting(U,'finance_mode','off');send(message('99',1));assert not s.transaction_by_key(U,f'tg:{U}:1')
-    bot.tenant_directory().claim(G,U,rules);rules.remember(G,'group','supergroup')
+    bot.tenant_directory().claim(G,U,rules);rules.remember(G,'group','supergroup');rules.set_setting(G,'mini_group:auto_operator','0')
     send(message('50 ARS',2,G,999));assert not s.transaction_by_key(G,f'tg:{G}:2')
     send(message('50 ARS',3,G,U));assert s.transaction_by_key(G,f'tg:{G}:3')['amount_minor']==-5000
-    monkeypatch.setattr(bot,'ALLOW_GROUP_FINANCE',True);send(message('25 ARS',4,G,999));assert s.transaction_by_key(G,f'tg:{G}:4')['amount_minor']==-2500
+    rules.set_setting(G,'mini_group:auto_operator','1');send(message('25 ARS',4,G,999));assert s.transaction_by_key(G,f'tg:{G}:4')['amount_minor']==-2500
     assert not receipt.called
 
 def test_configured_finance_copy_has_source_and_retry_dedup(local,monkeypatch):

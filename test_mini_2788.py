@@ -31,9 +31,9 @@ def test_link_and_authenticated_context(group):
     with pytest.raises(PermissionError):mini_app.authenticate(raw.replace(link,mini_group.token(TOKEN,G)),TOKEN,with_start=True)
     assert mini_app.data(bot,OP,{'action':'chats'},link)['launch']=={'chat':str(G),'add':True}
     assert mini_app.data(bot,VIEW,{'action':'chats'},link)['launch']=={'chat':str(G),'add':False}
-    with pytest.raises(PermissionError):mini_app.data(bot,OTHER,{'action':'chats'},link)
+    assert mini_app.data(bot,OTHER,{'action':'chats'},link)['launch']=={'chat':str(G),'add':True}
     assert mini_app.data(bot,OP,{'action':'chats','start_param':link})['launch'] is None
-    set_group_role(group[1],G,OP,'')
+    set_group_role(group[1],G,OP,'blocked')
     with pytest.raises(PermissionError):mini_app.data(bot,OP,{'action':'chats'},link)
 
 

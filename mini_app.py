@@ -32,7 +32,15 @@ def launch(bot,cid,uid):
         return bot.safe_call('sendMessage',{'chat_id':cid,'text':'Откройте личный чат с ботом и отправьте /app. В приложении доступны ваши подключённые группы.'})
     address=url(bot)
     if not address:return bot.safe_call('sendMessage',{'chat_id':cid,'text':'Mini App выключен или не настроен HTTPS-адрес. Проверьте HTTPS-адрес сервиса.'})
-    return bot.safe_call('sendMessage',{'chat_id':cid,'text':'📱 Переправа · Mini App','reply_markup':{'keyboard':[[{'text':OPEN_LABEL,'web_app':{'url':address}}]],'resize_keyboard':True,'is_persistent':True}})
+    bot.safe_call('sendMessage',{'chat_id':cid,'text':'Полный кабинет доступен также через кнопку меню рядом с полем ввода.','reply_markup':{'keyboard':[[{'text':OPEN_LABEL}]],'resize_keyboard':True,'is_persistent':True}})
+    return open_full(bot,cid,uid)
+
+
+def open_full(bot,cid,uid):
+    if cid!=uid or cid<=0:return None
+    address=url(bot)
+    if not address:return bot.safe_call('sendMessage',{'chat_id':cid,'text':'Не настроен HTTPS-адрес Mini App.'})
+    return bot.safe_call('sendMessage',{'chat_id':cid,'text':'📱 Полный Mini App','reply_markup':{'inline_keyboard':[[{'text':OPEN_LABEL,'web_app':{'url':address}}]]}})
 
 
 def authenticate(raw,token,now=None,*,with_start=False):
@@ -62,12 +70,17 @@ def access_role(bot,uid,cid):
     if cid<0 and cid in bot.system_routes()._disabled():return None
     if base_manager(bot,uid,cid):return 'owner'
     if cid>=0 or not hasattr(bot,'tenant_directory'):return None
-    from tenant_auth import group_role
+    from tenant_auth import group_role,known_group_member
     controlling=bot.chat_owner(cid)
     if controlling and not bot.tenant_rules(controlling).registered(cid):return None
     rules=bot.chat_rules(cid)
     if not rules or not rules.registered(cid):return None
-    return group_role(bot.tenant_directory(),cid,uid)
+    directory=bot.tenant_directory()
+    explicit=group_role(directory,cid,uid)
+    if explicit=='blocked':return None
+    if explicit:return explicit
+    if mini_group.flag(bot,cid,'auto_operator') and known_group_member(directory,cid,uid) and mini_group.verified_auto_member(bot,cid,uid):return 'operator'
+    return None
 
 
 def allowed(bot,uid,cid):
@@ -168,7 +181,7 @@ def receive_member_pick(bot,msg):
     if type(target) is not int or not 0<target<2**52:return
     _MEMBER_PICK[key]={**pending,'selected':target}
     address=url(bot)
-    markup={'keyboard':[[{'text':OPEN_LABEL,'web_app':{'url':address}}]],'resize_keyboard':True,'is_persistent':True} if address else {'remove_keyboard':True}
+    markup={'keyboard':[[{'text':OPEN_LABEL}]],'resize_keyboard':True,'is_persistent':True} if address else {'remove_keyboard':True}
     bot.deferred_call('sendMessage',{'chat_id':uid,'text':'Пользователь выбран. Вернитесь в Mini_app, выберите группу '+str(pending['chat'])+' и обновите список участников. Членство будет проверено до назначения прав.','reply_markup':markup})
 
 
@@ -219,7 +232,7 @@ def role_api(bot,uid,cid,p,role):
             except Exception:pass
         granted=group_roles(directory,cid);known=group_members(directory,cid)
         candidates=[{'id':str(k),'title':v} for k,v in known.items() if k not in (uid,owner) and not bot.system_owner(k) and k not in granted]
-        return {'owner':str(owner),'members':[{'id':str(k),'role':v,'title':known.get(k,str(k))} for k,v in sorted(granted.items())], 'candidates':candidates,'known_count':len(known),'total_count':total,'granted_count':len(granted),'selection':selection,'admins_refreshed':admins_ok,'can_grant_admin':role=='owner'}
+        return {'owner':str(owner),'members':[{'id':str(k),'role':v,'title':known.get(k,str(k))} for k,v in sorted(granted.items())], 'candidates':candidates,'known_count':len(known),'total_count':total,'granted_count':sum(v!='blocked' for v in granted.values()),'auto_operator':mini_group.flag(bot,cid,'auto_operator'),'selection':selection,'admins_refreshed':admins_ok,'can_grant_admin':role=='owner'}
     target=p.get('user_id');new=p.get('role');expected=p.get('expected','')
     if not isinstance(target,str) or not re.fullmatch('[1-9][0-9]{0,15}',target) or int(target)>=2**52 or new not in GROUP_ROLES|{''} or expected not in GROUP_ROLES|{''}:raise ValueError('Неверный Telegram ID или роль.')
     target=int(target)
@@ -227,14 +240,14 @@ def role_api(bot,uid,cid,p,role):
     old=group_roles(directory,cid).get(target,'')
     if old!=expected:raise ValueError('Права изменились. Обновите список.')
     if role!='owner' and ('admin' in (old,new)):raise PermissionError('Администраторов назначает владелец группы.')
-    if new:
+    if new and new!='blocked':
         m=bot.TG.call('getChatMember',{'chat_id':cid,'user_id':target},timeout=8)
         if not isinstance(m,dict) or (m.get('user') or {}).get('id')!=target or (m.get('user') or {}).get('is_bot') or not (m.get('status') in ('creator','administrator','member') or (m.get('status')=='restricted' and m.get('is_member'))):raise ValueError('Пользователь должен состоять в группе.')
     # Recheck after the remote call; permission changes take effect on next request.
     if access_role(bot,uid,cid)!=role or group_roles(directory,cid).get(target,'')!=old:raise PermissionError('Права изменились. Обновите список.')
-    set_group_role(rules,cid,target,new,expected=old,actor=uid if role=='admin' else None);bot.MEGA.mark_dirty()
-    if new:remember_group_member(rules,cid,m.get('user') or {})
-    return {'notice':'Доступ сохранён.' if new else 'Доступ отозван.'}
+    set_group_role(rules,cid,target,new or 'blocked',expected=old,actor=uid if role=='admin' else None);bot.MEGA.mark_dirty()
+    if new and new!='blocked':remember_group_member(rules,cid,m.get('user') or {})
+    return {'notice':'Доступ сохранён.' if new and new!='blocked' else 'Доступ заблокирован.'}
 
 
 def is_owner(bot,uid):
@@ -480,6 +493,9 @@ def _data(bot,uid,payload,verified_start=""):
                 if item['chat_type'] in ('historical','discovered'):
                     own=bot.chat_rules(cid)
                     if own:title=next((x['title'] for x in own.known_chats() if int(x['chat_id'])==cid),title)
+                    if title==item['title'] and item['chat_type']=='historical':
+                        entry=bot.system_routes().catalog_cache.get(cid)
+                        if entry:title=entry[0]
                 chats.append({'id':str(cid),'title':str(title)[:160],'role':role})
         if target and not any(x['id']==target['chat'] for x in chats):raise PermissionError('Группа недоступна.')
         return {'chats':chats,'launch':target,'today':bot.today(),'owner_scope':{'available':is_owner(bot,uid) and uid!=bot.OWNER_ID,'shared':scope_id(bot,uid)!=uid,'id':str(scope_id(bot,uid))}}
@@ -508,7 +524,7 @@ def _data(bot,uid,payload,verified_start=""):
         month=payload.get('month');currency=payload.get('currency')
         if not isinstance(month,str) or not re.fullmatch(r'[0-9]{4}-(?:0[1-9]|1[0-2])',month) or not 1<=int(month[:4])<=9998:raise ValueError('Некорректный месяц.')
         if currency not in bot.STORE.currencies(cid):raise ValueError('Некорректная валюта.')
-        return {'month':month,'days':sorted(bot.STORE.calendar_transaction_days(cid,month,None)),'currency_days':sorted(bot.STORE.calendar_transaction_days(cid,month,currency))}
+        return {'month':month,**bot.STORE.calendar_activity(cid,month,currency)}
     if action=='group_attach':
         if cid!=uid:raise PermissionError('Откройте личный чат.')
         group=payload.get('group_id')
@@ -1191,7 +1207,7 @@ def directive_restore(bot,uid,cid,stage,digest,token,*,selected_only=False,sourc
                 # original archived tenant ID (never remapped to the importer).
                 keep={}
                 if module=='forwarding' and not selected_only:
-                    keep=dict(db.execute("SELECT key,value FROM settings WHERE key IN ('additional_owner_id','unified_owner_id','tenant_owner_id','google_spreadsheet_id') OR key LIKE 'unified_actor:%' OR key GLOB 'mini_role:*' OR key GLOB 'mini_member:*' OR key GLOB 'mini_view:*' OR key IN ('mini_group:message_id','mini_group:pinned_id')"))
+                    keep=dict(db.execute("SELECT key,value FROM settings WHERE key IN ('additional_owner_id','unified_owner_id','tenant_owner_id','google_spreadsheet_id') OR key LIKE 'unified_actor:%' OR key GLOB 'mini_role:*' OR key GLOB 'mini_member:*' OR key GLOB 'mini_view:*' OR key IN ('mini_group:message_id','mini_group:pinned_id','mini_group:auto_operator')"))
                 for t in reversed(order):
                     if selected_only and module=='forwarding' and t=='settings':
                         db.execute("DELETE FROM settings WHERE key IN ('finance_mode','forward_bot_messages')")
@@ -1202,7 +1218,7 @@ def directive_restore(bot,uid,cid,stage,digest,token,*,selected_only=False,sourc
                     if selected_only and module=='forwarding' and t=='settings':
                         sql+=" WHERE key IN ('finance_mode','forward_bot_messages')"
                     elif module=='forwarding' and t=='settings':
-                        sql+=" WHERE key NOT IN ('additional_owner_id','unified_owner_id','google_spreadsheet_id') AND key NOT LIKE 'unified_actor:%' AND key NOT GLOB 'mini_role:*' AND key NOT GLOB 'mini_member:*' AND key NOT GLOB 'mini_view:*' AND key NOT IN ('mini_group:message_id','mini_group:pinned_id')"
+                        sql+=" WHERE key NOT IN ('additional_owner_id','unified_owner_id','google_spreadsheet_id') AND key NOT LIKE 'unified_actor:%' AND key NOT GLOB 'mini_role:*' AND key NOT GLOB 'mini_member:*' AND key NOT GLOB 'mini_view:*' AND key NOT IN ('mini_group:message_id','mini_group:pinned_id','mini_group:auto_operator')"
                     rows=src.execute(sql)
                     if mapped or (verify_forwarding and t=='routes'):
                         from mini_migration import transform
