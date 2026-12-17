@@ -9,7 +9,7 @@ import secrets
 import mini_group
 from contextvars import ContextVar
 from collections import Counter
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
@@ -737,6 +737,22 @@ def restore_reminders_remote(bot,uid,cid,source,*,apply):
     return {**result,'normalization':normalization}
 
 
+def google_report_period(gm,p,today):
+    """Manual report range, independent of the automatic Thu–Wed sheets."""
+    kind=p.get('kind');day=_day(p.get('report_day') or p.get('day') or today)
+    if kind=='custom':a,b=_day(p.get('start')),_day(p.get('end'))
+    elif kind=='weekday':
+        first=_integer(p.get('week_start'),0,6);last=_integer(p.get('week_end'),0,6)
+        d=date.fromisoformat(day);a=d-timedelta(days=(d.weekday()-first)%7)
+        b=(a+timedelta(days=(last-first)%7)).isoformat();a=a.isoformat()
+    elif kind in ('day','today','yesterday','week','thu','month','prev_month','all'):
+        a,b=gm.gs.period('day',day) if kind=='day' else gm.choose(kind,day)
+    else:raise ValueError('Неизвестный период')
+    if a>b:raise ValueError('Неверный период')
+    if kind!='all':_day(a);_day(b)
+    return kind,day,a,b
+
+
 def google_extra(bot,cid,uid,action,p):
     import google_menu as gm
     if cid!=uid:raise PermissionError('Google доступен в личном чате.')
@@ -785,11 +801,8 @@ def google_extra(bot,cid,uid,action,p):
         if not gm.mode_enabled(bot,cid,2):raise ValueError('Режим 2 выключен.')
         sid=gm.target(bot,cid,2)
         if not sid:raise ValueError('Сначала подключите таблицу.')
-        kind=p.get('kind');day=_day(p.get('day') or bot.today())
-        if kind=='custom':a,b=_day(p.get('start')),_day(p.get('end'))
-        elif kind in ('today','yesterday','week','thu','month','prev_month','all'):a,b=gm.choose(kind,day)
-        else:raise ValueError('Неизвестный период')
-        if a>b:raise ValueError('Неверный период')
+        kind,day,a,b=google_report_period(gm,p,bot.today())
+        if kind in ('day','weekday'):kind='custom'
         style=_integer(p.get('style',0),0,20)
         if style:
             import google_visual
@@ -1320,7 +1333,10 @@ def _module(bot,cid,uid,action,p):
             except gm.gs.GoogleError:continue
             if sid:links.append({'lane':n,'url':gm.sheet_link(sid)})
         import google_visual
-        return {'visual_styles':list(google_visual.NAMES),'visual_style':bot.STORE.mode2_style(cid),'text':_readable(gm.view(bot,cid,'google_home')[0]),'display':dict(zip(('thousands','people'),bot.STORE.google_display(cid))),'links':links,'owner':is_owner(bot,uid),'modes':[{'id':n,'enabled':gm.mode_enabled(bot,cid,n)} for n in (1,2,3)]}
+        import google_technical as tech
+        auto_status=gm.auto.STATUS.get(int(cid),{})
+        health={'all':str(auto_status.get('all',''))[:300],'week':str(auto_status.get('week',''))[:300],'tech':str(tech.STATUS.get(int(cid),'') or '')[:300],'last':str(gm.STATUS.get(int(cid),'') or '')[:300]}
+        return {'status':health,'visual_styles':list(google_visual.NAMES),'visual_style':bot.STORE.mode2_style(cid),'text':_readable(gm.view(bot,cid,'google_home')[0]),'display':dict(zip(('thousands','people'),bot.STORE.google_display(cid))),'links':links,'owner':is_owner(bot,uid),'modes':[{'id':n,'enabled':gm.mode_enabled(bot,cid,n)} for n in (1,2,3)]}
     if action=='google_mode':
         import google_menu as gm
         n=_integer(p.get('mode'),1,3)
@@ -1329,12 +1345,11 @@ def _module(bot,cid,uid,action,p):
         return {'notice':'Режим Google сохранён.'}
     if action=='google_report':
         import google_menu as gm
-        kind=p.get('kind');day=_day(p.get('day') or bot.today())
-        if kind not in ('day','week','thu','month','all'):raise ValueError('Неизвестный период')
+        kind,day,start,end=google_report_period(gm,p,bot.today())
+        if kind in ('weekday','yesterday','prev_month'):kind='custom'
         if not gm.mode_enabled(bot,cid,1):raise ValueError('Режим 1 Google выключен')
         sid=gm.target(bot,cid,1)
         if not sid:raise ValueError('Сначала подключите Google в чате')
-        start,end=gm.gs.period(kind,day)
         def job():
             gm.mode_guard(bot,cid,sid,1)
             rows=gm.gs.report_rows(bot.STORE,cid,start,end)
