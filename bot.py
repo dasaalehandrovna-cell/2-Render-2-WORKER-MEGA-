@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mini_app 2.7.110 — independent Mini App edition."""
+"""Mini_app 2.7.111 — independent Mini App edition."""
 import asyncio
 import csv
 import hashlib
@@ -3302,7 +3302,7 @@ def handle_callback(cb):
             deferred_call('answerCallbackQuery',{'callback_query_id':cb.get('id'),'text':'Недостаточно прав','show_alert':True});return
         deferred_call('answerCallbackQuery',{'callback_query_id':cb.get('id')})
         if data.startswith('rem:') and _expire_interface(cid,user,callback=True):return
-        _cancel_edit(cid,user)
+        if data.startswith('rem:'):_cancel_edit(cid,user)
         if data.startswith('rem:'):STORE.touch_deadline(cid,user,'reminder')
         if data.startswith('rem:') and STORE.panel(cid).get('view_screen')!='reminder':
             return
@@ -3784,7 +3784,7 @@ def _boot_diagnostic(update):
         text=render_memory.view(MEGA.transport,cache_counts={"Панели чатов":len(PANEL_UI.states),"Контексты владельцев":len(_TENANT_CONTEXTS),"Сессии Google":len(google_auto.SESSIONS)+len(google_auto.ALL_SESSIONS)+len(google_technical.SESSIONS),"Кэш папок MEGA":len(MEGA.browser_cache)})
     else:
         client=MEGA._rc.status() if MEGA._rc and MEGA.transport=='megacmd' else {}
-        text=(f'⏳ <b>Mini_app 2.7.110 — восстановление</b>\nТранспорт: {escape(MEGA.transport)}\n'
+        text=(f'⏳ <b>Mini_app 2.7.111 — восстановление</b>\nТранспорт: {escape(MEGA.transport)}\n'
               f'Состояние: {escape(str(status["state"]))}\nЭтап MEGAcmd: {escape(str(client.get("stage","—")))}\n'
               f'Время этапа: {client.get("stage_elapsed_s",0)} с\nПопыток входа: {client.get("login_attempts",0)}\n'
               f'Причина: {escape(str(status["reason"] or "—"))}\nФинансовые изменения пока не принимаются.\n'
@@ -3804,7 +3804,7 @@ class Handler(BaseHTTPRequestHandler):
     def _health(self,with_body):
         if self.path not in {'/health','/','/keepalive'}:
             self.send_error(404);return
-        body=json.dumps({'ok':True,'service':'pereprava-finance','version':'2.7.110','edition':BUILD_NAME,
+        body=json.dumps({'ok':True,'service':'pereprava-finance','version':'2.7.111','edition':BUILD_NAME,
                          'callback_performance':fast_engine.callback_stats(),'google_performance':google_menu.gs.latency_stats(),'restore_ready':BOOT_READY.is_set(),'mega_ready':bool(MEGA.enabled and BOOT_RECOVERY_STATUS['state']=='ready' and MEGA._worker and MEGA._worker.is_alive()),'mega_last_confirmed':int(max(MEGA.last_critical_ok,MEGA.last_full_uploaded)),'mega_last_error':bool(MEGA.last_snapshot_error or MEGA.setup_problem),'mega_restore_snapshot_pending':bool(MEGA.pending_restore()),'mega_setup_problem':MEGA.setup_problem,'recovery_state':BOOT_RECOVERY_STATUS['state'],
                          'recovery_attempt':BOOT_RECOVERY_STATUS['attempt'],'recovery_reason':BOOT_RECOVERY_STATUS['reason'],
                          'recovery_retry_seconds':BOOT_RECOVERY_STATUS['retry_seconds'],
@@ -3872,7 +3872,7 @@ def notify_owner_ready_once():
     now=datetime.now(TZ).strftime('%Y-%m-%d %H:%M:%S %Z')
     commit=escape((os.getenv('RENDER_GIT_COMMIT') or '').strip()[:12] or '—')
     notice=(f'✅ <b>Бот запущен</b>\n'
-            f'🤖 {BUILD_NAME} · Mini_app 2.7.110\n'
+            f'🤖 {BUILD_NAME} · Mini_app 2.7.111\n'
             f'🧩 Интерфейс: {EDITION_DESCRIPTION}\n'
             f'🌐 Webhook: зарегистрирован\n'
             f'🕒 Старт: {now}\n'

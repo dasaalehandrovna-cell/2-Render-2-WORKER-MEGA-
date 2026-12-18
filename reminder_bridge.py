@@ -58,6 +58,11 @@ def relay(bot,cid,update):
         if scope!=cid and hasattr(bot,'business_id') and bot.business_id(cid)!=scope:
             return False  # Do not expose returned private data after revocation.
         effects=result.get('effects',[])
+        if callback_data.startswith('rd:') and not effects:
+            # The dispatcher may reject a stale/unverified receipt. Never claim
+            # completion; users can finish explicitly from the current list.
+            bot.safe_call('sendMessage',{'chat_id':cid,'text':'⏰ Выполнение этой кнопкой не подтверждено. Откройте актуальную напоминалку и нажмите «Выполнить».'})
+            return False
         if any((item.get('params') or {}).get('chat_id')!=scope for item in effects):raise ValueError('Unexpected reminder response scope')
         for item in effects:
             if scope!=cid:
@@ -203,12 +208,9 @@ def effect(bot,payload,*,interactive=False,generation=None):
     if menu and name in ('send_message','edit_message_text'):
         cid=params['chat_id']
         if interactive and (bot.STORE.panel(cid).get('view_screen')!='reminder' or (generation is not None and not bot.PANEL_UI.current(bot.STORE,cid,generation))):return True # newer navigation owns the window
-        if bot.STORE.panel(cid).get('view_screen')=='reminder':
-            from html import escape
-            confirmed=[]
-            mid=bot.panel_write(cid,escape(params['text']),markup,remote=True,generation=generation,on_published=lambda:confirmed.append(True))
-            if mid and confirmed:return {'message_id':mid} if name=='send_message' else True
-            raise RuntimeError('Reminder panel publication failed')
+        # Mini App intentionally suppresses legacy finance panels. Explicit
+        # Telegram reminder menus still use their own inline message; sending
+        # via panel_write() here was a no-op and falsely reported failure.
     # Explicitly treat Telegram's unchanged edit as successful.
     try:return bot.TG.call(method,params,timeout=5)
     except bot.TelegramError as exc:

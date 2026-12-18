@@ -695,7 +695,7 @@ def reminder_api(bot,uid,cid,p):
     import urllib.request
     if not bridge.configured():raise ValueError('Сервер напоминаний не настроен')
     action=p['action'];body={'chat':scope_id(bot,cid),'user':uid,'action':action,'targets_allowed':[x['id'] for x in bridge.target_scope(bot,cid,uid)]}
-    for k in ('id','revision','text','interval','start_date','end_date','start_hour','end_hour','targets','targets_revision','settings_revision','enabled','state','request_id','page'):
+    for k in ('id','revision','text','interval','start_date','end_date','start_hour','end_hour','targets','targets_revision','settings_revision','enabled','state','request_id','page','status','minutes'):
         if k in p:body[k]=p[k]
     req=urllib.request.Request(bridge.URL+'/v1/web-reminder',data=json.dumps(body,ensure_ascii=False).encode(),headers={'Content-Type':'application/json','Authorization':'Bearer '+bridge.KEY},method='POST')
     from fast_engine import request_timeout
