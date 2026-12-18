@@ -209,10 +209,10 @@ def sync_period(client,store,cid,sid,start,end,guard,scope=None,weekly=False,all
     old,initial=read_grid(sheet)
     reserves=store.reserve_config(cid);quote=usd_rate.cached()
     thousands,people=store.google_display(cid);scale=thousands
-    format_marker='display-v5:ars:'+str(int(scale))
+    format_marker='display-v6:ars:'+str(int(scale))
     previous_format=[[grid_cell(sheet.prefetched,0,1)]] if sheet.prefetched is not None else sheet.read('B1:B1')
     reformat=previous_format!=[[format_marker]]
-    old_format=previous_format not in ([["display-v5:ars:0"]],[["display-v5:ars:1"]])
+    old_format=previous_format not in ([["display-v6:ars:0"]],[["display-v6:ars:1"]])
     from google_technical import manual_cells
     managed={'reserve:'+cc for cc in reserves}|({'rate:ARS'} if quote else set())|({'people:ARS'} if people else set())
     saved=manual_cells(store,cid,sid,legacy_title,old,managed)
@@ -256,7 +256,7 @@ def sync_period(client,store,cid,sid,start,end,guard,scope=None,weekly=False,all
         money=THOUSANDS if scale and current=='ARS' else MONEY
         names=headers[current]
         if typ=='tx' and not existing:
-            req.append(formatting(sheet.gid,row-1,row,1,width,{'backgroundColor':WHITE}))
+            req.append(formatting(sheet.gid,row-1,row,1,4+len(names),{'backgroundColor':WHITE}))
         for j,(v,p) in enumerate(zip(vv,pp)):
             formula=isinstance(v,Formula)
             if existing and v==p and not (structural and formula):continue
@@ -292,12 +292,17 @@ def sync_period(client,store,cid,sid,start,end,guard,scope=None,weekly=False,all
                 current=key.split(':',1)[1]
                 if all_blocks or current=='ARS':
                     end_row=after.index('end:'+current)+2
-                    req.append(formatting(sheet.gid,row-1,end_row,3,width,{'numberFormat':THOUSANDS if scale and current=='ARS' else MONEY}))
+                    req.append(formatting(sheet.gid,row-1,end_row,3,4+len(headers[current]),{'numberFormat':THOUSANDS if scale and current=='ARS' else MONEY}))
             if not all_blocks and current!='ARS':continue
             if typ in ('people','rate','foodper'):
                 req.append(formatting(sheet.gid,row-1,row,3,4,{'numberFormat':FOOD_DECIMAL if typ=='foodper' else MONEY}))
             if typ=='gap':
-                req.append(formatting(sheet.gid,row-1,row,1,width,{'backgroundColor':ORANGE}))
+                own_width=4+len(headers[current])
+                req.append(formatting(sheet.gid,row-1,row,1,own_width,{'backgroundColor':ORANGE}))
+                # Clear the legacy cross-currency tail, and any inherited fill
+                # on a newly inserted separator. Never touch values/formulas
+                # or cells beyond the managed register's maximum width.
+                if own_width<width:req.append(formatting(sheet.gid,row-1,row,own_width,width,{'backgroundColor':WHITE}))
         if reformat:req.append(patch_cell(sheet.gid,1,1,format_marker))
     # All structural operations and data updates commit in one Sheets batch;
     # ambiguous network results are reconciled by rereading identities next pass.

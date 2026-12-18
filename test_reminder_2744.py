@@ -16,7 +16,7 @@ class Bridge(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup);self.root=Path(self.tmp.name)
         self.store=Storage(self.root/'finance');self.tg=TG();self.stack=ExitStack();self.addCleanup(self.stack.close)
-        for name,value in [('STORE',self.store),('TG',self.tg),('OWNER_ID',CID),('PANEL_UI',PanelUI())]:self.stack.enter_context(patch.object(bot,name,value))
+        for name,value in [('STORE',self.store),('TG',self.tg),('OWNER_ID',CID),('PANEL_UI',PanelUI()),('WEBHOOK_SECRET','test-secret')]:self.stack.enter_context(patch.object(bot,name,value))
         self.stack.enter_context(patch.object(bot,'remember_for_system_owner',return_value=False));self.stack.enter_context(patch.object(bot.MEGA,'mark_dirty'))
         self.stack.enter_context(patch.object(rem,'KEY',KEY))
         self.cloud=self.root/'cloud';(self.cloud/'rem-test').mkdir(parents=True)
@@ -50,6 +50,15 @@ class Bridge(unittest.TestCase):
     def msg(self,text,mid):return {'chat':{'id':CID,'type':'private','first_name':'Test'},'from':{'id':CID,'is_bot':False},'message_id':mid,'text':text,'date':int(time.time())}
     def press(self,caption,mid):bot.handle_message(self.msg(caption,mid))
     def callback(self,mid,data):bot.handle_callback({'id':f'cb-{mid}-{data}','from':{'id':CID,'is_bot':False},'message':{'message_id':mid,'chat':{'id':CID,'type':'private'}},'data':data})
+    def webhook_callback(self,mid,data):
+        raw={'callback_query':{'id':f'webhook-{mid}-{time.time_ns()}','from':{'id':CID,'is_bot':False},'message':{'message_id':mid,'chat':{'id':CID,'type':'private'}},'data':data}}
+        req=urllib.request.Request(self.main_url+'/webhook',data=json.dumps(raw).encode(),headers={'X-Telegram-Bot-Api-Secret-Token':'test-secret','Content-Type':'application/json'},method='POST')
+        with urllib.request.urlopen(req,timeout=10) as resp:self.assertEqual(resp.status,200)
+    def wait_for(self,condition):
+        for _ in range(200):
+            if condition():return
+            time.sleep(.05)
+        self.fail('Webhook did not complete')
     def last_inline(self):
         return next((mid,msg) for (cid,mid),msg in reversed(list(self.tg.messages.items())) if cid==CID and (msg.get('reply_markup') or {}).get('inline_keyboard'))
     def test_full_roundtrip(self):
@@ -70,8 +79,10 @@ class Bridge(unittest.TestCase):
         self.assertEqual(self.store.message_transactions(CID,f'tg:{CID}:12'),[])
         result=subprocess.run([sys.executable,'-c',f'import bot; [bot.deliver({CID},k) for k in bot.claim_cycle({CID},"{key}",bot.now())]'],cwd=self.rem_source,env=self.env,capture_output=True,text=True,timeout=15)
         self.assertEqual(result.returncode,0,result.stderr)
-        mid,m=self.last_inline();self.assertIn('⏰ 1000 Проверить насос',m['text']);data=m['reply_markup']['inline_keyboard'][0][0]['callback_data'];self.assertTrue(data.startswith('rd:'));self.callback(mid,data)
-        with closing(sqlite3.connect(path)) as db:self.assertEqual(db.execute('SELECT completed FROM reminders WHERE id=?',(key,)).fetchone()[0],1)
+        mid,m=self.last_inline();self.assertIn('⏰ 1000 Проверить насос',m['text']);data=m['reply_markup']['inline_keyboard'][0][0]['callback_data'];self.assertTrue(data.startswith('rd:'));self.webhook_callback(mid,data)
+        self.wait_for(lambda: 'Повторы остановлены' in self.tg.messages.get((CID,mid),{}).get('text',''))
+        with closing(sqlite3.connect(path)) as db:self.assertEqual(db.execute('SELECT completed,enabled,next_at FROM reminders WHERE id=?',(key,)).fetchone(),(1,0,''))
+        self.webhook_callback(mid,data);self.wait_for(lambda: 'Уже выполнено' in self.tg.messages.get((CID,mid),{}).get('text',''))
         self.assertEqual(self.store.panel(CID)['view_screen'],'day')
     def test_auth_and_unavailable(self):
         req=urllib.request.Request(self.main_url+'/v1/telegram',data=b'{}',headers={'Authorization':'Bearer wrong','X-Module':'reminders'},method='POST')

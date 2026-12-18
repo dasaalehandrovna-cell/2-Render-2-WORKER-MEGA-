@@ -599,11 +599,11 @@ def _tx(payload,currency):
 
 
 def _text_transaction(bot,payload,currency,editing=False):
-    from finance_business import parse_financial_message
+    from finance_business import parse_financial_message,finance_input_issue
     raw=payload.get('text')
     if not isinstance(raw,str) or not raw.strip() or len(raw)>1000 or raw.lstrip().startswith('/') or re.search(r'(?m)^\s*(?:@[A-Za-z0-9_]{5,32}\s+)?✏️UID:',raw):raise ValueError('Введите финансовый текст до 1000 символов')
     txs=bot._parse_edit_transaction(raw,currency) if editing else parse_financial_message(raw,default_currency=currency,allow_legacy=True)
-    if len(txs)!=1:raise ValueError('В тексте не найдена сумма')
+    if len(txs)!=1:raise ValueError(finance_input_issue(raw,txs) or 'В тексте не найдена сумма')
     tx=txs[0]
     if editing and (tx.currency!=currency or tx.ambiguous):raise ValueError('Нужна одна однозначная сумма в исходной валюте')
     return tx
@@ -1636,7 +1636,10 @@ def full_data(bot,uid,p,cid):
     if action=='create':
         key=p.get('request_id')
         if not isinstance(key,str) or not re.fullmatch('[0-9a-f]{32}',key):raise ValueError('Некорректный ID запроса')
-        tx=_text_transaction(bot,p,currency) if 'text' in p else _tx(p,currency);routes=(bot.unified_routes(cid) if hasattr(bot,'unified_routes') else bot.system_routes().routes_fast(cid)) if bot.OWNER_ID else []
+        tx=_text_transaction(bot,p,currency) if 'text' in p else _tx(p,currency)
+        if tx.ambiguous and (p.get('confirmed_amount')!=str(tx.amount_minor) or p.get('confirmed_currency')!=tx.currency):
+            raise ValueError('Неоднозначная сумма. Разберите текст и подтвердите найденную сумму и валюту.')
+        routes=(bot.unified_routes(cid) if hasattr(bot,'unified_routes') else bot.system_routes().routes_fast(cid)) if bot.OWNER_ID else []
         if s.source_event_rows(cid,'web:'+str(uid)+':'+key):return {'notice':'Операция уже принята.'}
         if routes or (hasattr(rules,'get_setting') and rules.get_setting(cid,'web_create:'+str(uid)+':'+key,'')):return routed_create(bot,rules,uid,cid,key,day,tx,routes)
         inserted,_=s.add_transaction(cid,'web:'+str(uid)+':'+key,day,tx,0)

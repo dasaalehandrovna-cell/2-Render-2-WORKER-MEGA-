@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mini_app 2.7.111 — independent Mini App edition."""
+"""Mini_app 2.7.112 — independent Mini App edition."""
 import asyncio
 import csv
 import hashlib
@@ -25,7 +25,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from finance_parser import parse_transaction, Transaction
-from finance_business import parse_financial_message
+from finance_business import parse_financial_message, explicit_currency, finance_input_issue
 from storage import Storage,SQL_TRACE,BUSINESS_SCOPE
 from panel_ui import PanelUI,append_phrase
 import fast_engine
@@ -819,12 +819,22 @@ def parse_message_finance(cid,txt):
     values=parse_financial_message(txt,allow_legacy=FINANCE_LEGACY_INPUT)
     if not values:return ()
     # Explicit currency always wins; don't query UI on every normal finance input.
-    explicit=bool(re.search(r'(?<!\w)(?:ARS|USD|EUR|RUB|BRL|UYU|PESO|PESOS|ПЕСО|АРС|УСД|USД|ДОЛ)(?!\w)',
-                            txt,re.I) or '$' in txt)
-    if explicit:return values
+    if explicit_currency(txt):return values
     current=STORE.panel(cid).get('currency') or 'ARS'
     if current=='ARS':return values
     return parse_financial_message(txt,default_currency=current,allow_legacy=FINANCE_LEGACY_INPUT)
+
+
+def finance_review(cid,mid,reason,txs=(),*,edited=False):
+    """Inform the sender; correcting the original text uses its existing UID.
+    Do not store incomplete finance or start an outbox/confirmation queue.
+    """
+    text='⚠️ '+reason+'. '+('Предыдущая запись не изменена. ' if edited else 'Операция не записана. ')
+    if txs:
+        tx=txs[0];v=abs(tx.amount_minor);amount=str(v//100)+(f'.{v%100:02d}' if v%100 else '')
+        text+='Первое число: '+('+' if tx.amount_minor>0 else '−' if tx.amount_minor<0 else '')+amount+' '+tx.currency+'. '
+    text+='Уточните сумму в исходном сообщении (например, −1500,50 ARS продукты).'
+    deferred_call('sendMessage',{'chat_id':cid,'text':text,'reply_to_message_id':mid})
 
 
 def store_message_finance(cid,key,day,txs,mid):
@@ -1347,7 +1357,8 @@ def _edit_body(state,txt):
 def _parse_edit_transaction(body,currency):
     # The draft inserts a currency token after the amount. It is metadata, not a note.
     raw=str(body or '').strip()
-    match=re.match(r'^([+−–-]?\s*\d+(?:[.,]\d+)*)\s+([A-Za-z]{3,8})(?=\s|$)',raw)
+    from finance_business import AMOUNT_TOKEN
+    match=re.match(r'^([+−–-]?\s*'+AMOUNT_TOKEN+r')\s+([A-Za-z]{3,8})(?=\s|$)',raw)
     if match and match.group(2).upper()==currency:
         tail=raw[match.end():].strip()
         from finance_parser import parse_amount
@@ -3240,11 +3251,20 @@ def handle_edited_message(msg):
         rules=system_routes()
         if rules.routes_fast(cid) or (rules._path(cid).is_file() and rules.deliveries(cid,mid)):
             txs=parse_financial_message(text,allow_legacy=FINANCE_LEGACY_INPUT)
+            issue=finance_input_issue(text,txs)
+            if issue:
+                if human:finance_review(cid,mid,issue,txs,edited=True)
+                return
             _schedule_link_change(cid,mid,txs,finance_day(msg),delete=not bool(txs))
         return
     existing=STORE.message_transactions(cid,key) if STORE._file(STORE.finance_id(cid)).is_file() else []
     txs=(parse_financial_message(text,default_currency=existing[0]['currency'],allow_legacy=FINANCE_LEGACY_INPUT)
          if existing else parse_message_finance(cid,text))
+    issue=finance_input_issue(text,txs)
+    if issue:
+        LOG.info('FINANCE edit chat=%s msg=%s decision=needs_review',cid,mid)
+        if human:finance_review(cid,mid,issue,txs,edited=True)
+        return
     day=finance_day(msg)
     # Local finance must honor finance mode and participant group policy.
     rules=input_rules
@@ -3289,6 +3309,19 @@ def _direct_navigation(cid,uid,code,panel):
     if code=='articles':STORE.clear_state(cid,uid);open_articles(cid,reset=True)
 
 
+def handle_reminder_delivery_callback(cb):
+    sender=cb.get('from') or {};msg=cb.get('message') or {};chat=msg.get('chat') or {}
+    cid=chat.get('id');uid=sender.get('id');mid=msg.get('message_id')
+    if type(cid) is not int or not cid or type(uid) is not int or uid<=0 or sender.get('is_bot') or type(mid) is not int or mid<=0:
+        if cb.get('id'):deferred_call('answerCallbackQuery',{'callback_query_id':cb['id'],'text':'Недоступная кнопка напоминания'})
+        return
+    # Only the authenticated dispatcher verifies the original delivery receipt
+    # and recipient. No finance role or selected screen is required.
+    if cb.get('id'):deferred_call('answerCallbackQuery',{'callback_query_id':cb['id']})
+    LOG.info('REMINDER delivery callback chat=%s msg=%s',cid,mid)
+    return reminders.callback(__import__(__name__),cb)
+
+
 @_in_owner_scope
 def handle_callback(cb):
     """Dispatch direct navigation; legacy and context-dependent captions remain mapped."""
@@ -3297,7 +3330,8 @@ def handle_callback(cb):
     chat=msg.get('chat') or {}
     cid=chat.get('id')
     data=str(cb.get('data') or '')
-    if cid is not None and user is not None and data.startswith(('rem:','rd:')):
+    if data.startswith('rd:'):return handle_reminder_delivery_callback(cb)
+    if cid is not None and user is not None and data.startswith('rem:'):
         if (cb.get('from') or {}).get('is_bot') or (data.startswith('rem:') and not can_manage(cid,user,chat.get('type') or ('group' if int(cid)<0 else 'private'))):
             deferred_call('answerCallbackQuery',{'callback_query_id':cb.get('id'),'text':'Недостаточно прав','show_alert':True});return
         deferred_call('answerCallbackQuery',{'callback_query_id':cb.get('id')})
@@ -3489,6 +3523,7 @@ def _handle_update_context(update):
     cb=update.get('callback_query') or {};msg=cb.get('message') or update.get('message') or update.get('edited_message') or {}
     cid=(msg.get('chat') or {}).get('id');uid=((cb or msg).get('from') or {}).get('id')
     context=None
+    if str(cb.get('data') or '').startswith('rd:'):return _handle_update(update)
     if cid is not None and uid is not None and not ((cb or msg).get('from') or {}).get('is_bot') and can_manage(cid,uid,(msg.get('chat') or {}).get('type') or ('private' if cid>0 else 'group')):
         context=fast_engine.TIMEOUT_CONTEXT.set((cid,STORE.timers(cid)))
     try:return _handle_update(update)
@@ -3684,6 +3719,13 @@ def _mini_telegram_input(msg):
             routes=[{**r,'finance_enabled':0,'finance_mirror':0} for r in routes if r.get('normal_enabled')]
             if not routes:reason='viewer_finance_only'
     txs=parse_message_finance(cid,raw) if allowed and mode!='off' and not control else ()
+    finance_routes=any(r.get('finance_enabled') or r.get('finance_mirror') for r in routes)
+    route_txs=() if control or not finance_routes else txs or (parse_message_finance(cid,raw) if allowed else parse_financial_message(raw,allow_legacy=FINANCE_LEGACY_INPUT))
+    issue=finance_input_issue(raw,txs or route_txs) if not control and ((allowed and mode!='off') or finance_routes) else None
+    if issue:
+        LOG.info('FINANCE input chat=%s msg=%s decision=needs_review',cid,mid)
+        if human:finance_review(cid,mid,issue,txs or route_txs)
+        txs=route_txs=()
     day=finance_day(msg);inserted=0
     if txs:
         if human and kind=='private' and not relayed:
@@ -3699,7 +3741,6 @@ def _mini_telegram_input(msg):
     if routes:
         # Even when source accounting is off, enabled destination finance
         # routes still receive the parsed amount. No raw Telegram menu dispatch.
-        route_txs=() if control else txs or (parse_message_finance(cid,raw) if allowed else parse_financial_message(raw,allow_legacy=FINANCE_LEGACY_INPUT))
         engine=chat_engine(cid)
         LOG.info('FORWARD input src=%s msg=%s decision=%s routes=%s finance=%s',cid,mid,reason,len(routes),bool(route_txs))
         if engine:
@@ -3722,6 +3763,7 @@ def _handle_update(update):
     if 'chat_member' in update:return handle_account_membership(update['chat_member'])
     cb=update.get('callback_query')
     if cb:
+        if str(cb.get('data') or '').startswith('rd:'):return handle_reminder_delivery_callback(cb)
         if cb.get('id'):safe_call('answerCallbackQuery',{'callback_query_id':cb['id'],'text':'Откройте Mini App'})
         return
     msg=update.get('message') or update.get('channel_post')
@@ -3784,7 +3826,7 @@ def _boot_diagnostic(update):
         text=render_memory.view(MEGA.transport,cache_counts={"Панели чатов":len(PANEL_UI.states),"Контексты владельцев":len(_TENANT_CONTEXTS),"Сессии Google":len(google_auto.SESSIONS)+len(google_auto.ALL_SESSIONS)+len(google_technical.SESSIONS),"Кэш папок MEGA":len(MEGA.browser_cache)})
     else:
         client=MEGA._rc.status() if MEGA._rc and MEGA.transport=='megacmd' else {}
-        text=(f'⏳ <b>Mini_app 2.7.111 — восстановление</b>\nТранспорт: {escape(MEGA.transport)}\n'
+        text=(f'⏳ <b>Mini_app 2.7.112 — восстановление</b>\nТранспорт: {escape(MEGA.transport)}\n'
               f'Состояние: {escape(str(status["state"]))}\nЭтап MEGAcmd: {escape(str(client.get("stage","—")))}\n'
               f'Время этапа: {client.get("stage_elapsed_s",0)} с\nПопыток входа: {client.get("login_attempts",0)}\n'
               f'Причина: {escape(str(status["reason"] or "—"))}\nФинансовые изменения пока не принимаются.\n'
@@ -3804,7 +3846,7 @@ class Handler(BaseHTTPRequestHandler):
     def _health(self,with_body):
         if self.path not in {'/health','/','/keepalive'}:
             self.send_error(404);return
-        body=json.dumps({'ok':True,'service':'pereprava-finance','version':'2.7.111','edition':BUILD_NAME,
+        body=json.dumps({'ok':True,'service':'pereprava-finance','version':'2.7.112','edition':BUILD_NAME,
                          'callback_performance':fast_engine.callback_stats(),'google_performance':google_menu.gs.latency_stats(),'restore_ready':BOOT_READY.is_set(),'mega_ready':bool(MEGA.enabled and BOOT_RECOVERY_STATUS['state']=='ready' and MEGA._worker and MEGA._worker.is_alive()),'mega_last_confirmed':int(max(MEGA.last_critical_ok,MEGA.last_full_uploaded)),'mega_last_error':bool(MEGA.last_snapshot_error or MEGA.setup_problem),'mega_restore_snapshot_pending':bool(MEGA.pending_restore()),'mega_setup_problem':MEGA.setup_problem,'recovery_state':BOOT_RECOVERY_STATUS['state'],
                          'recovery_attempt':BOOT_RECOVERY_STATUS['attempt'],'recovery_reason':BOOT_RECOVERY_STATUS['reason'],
                          'recovery_retry_seconds':BOOT_RECOVERY_STATUS['retry_seconds'],
@@ -3872,7 +3914,7 @@ def notify_owner_ready_once():
     now=datetime.now(TZ).strftime('%Y-%m-%d %H:%M:%S %Z')
     commit=escape((os.getenv('RENDER_GIT_COMMIT') or '').strip()[:12] or '—')
     notice=(f'✅ <b>Бот запущен</b>\n'
-            f'🤖 {BUILD_NAME} · Mini_app 2.7.111\n'
+            f'🤖 {BUILD_NAME} · Mini_app 2.7.112\n'
             f'🧩 Интерфейс: {EDITION_DESCRIPTION}\n'
             f'🌐 Webhook: зарегистрирован\n'
             f'🕒 Старт: {now}\n'

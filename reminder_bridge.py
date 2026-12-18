@@ -69,11 +69,19 @@ def relay(bot,cid,update):
                 item=copy.deepcopy(item);params=item['params'];params['chat_id']=cid
                 for key in ('message_id','reply_to_message_id'):
                     if wire_mid is not None and params.get(key)==wire_mid:params[key]=real_mid
-            effect(bot,item,interactive=True,generation=generation)
+            try:effect(bot,item,interactive=True,generation=generation)
+            except Exception:
+                if callback_data.startswith('rd:') and item.get('method')=='edit_message_text':
+                    text=(item.get('params') or {}).get('text','')
+                    if isinstance(text,str) and text:
+                        bot.LOG.warning('REMINDER result edit failed chat=%s; sending acknowledgement',cid)
+                        bot.safe_call('sendMessage',{'chat_id':cid,'text':text})
+                        continue
+                raise
         return True
     except Exception as exc:
         bot.LOG.warning('Reminder direct request failed chat=%s type=%s',cid,type(exc).__name__)
-        sent=bot.safe_call('sendMessage',{'chat_id':cid,'text':'⏰ Напоминалка недоступна или ответ не подтверждён. Финансы не изменены. Проверьте список перед повтором.'})
+        sent=bot.safe_call('sendMessage',{'chat_id':cid,'text':('⏰ Не удалось подтвердить выполнение через сервер. Проверьте список напоминаний и попробуйте ещё раз.' if (update.get('callback_query') or {}).get('data','').startswith('rd:') else '⏰ Напоминалка недоступна или ответ не подтверждён. Финансы не изменены. Проверьте список перед повтором.')})
         if isinstance(sent,dict) and sent.get('message_id'):
             timer=threading.Timer(5,bot.safe_call,args=('deleteMessage',{'chat_id':cid,'message_id':sent['message_id']}))
             timer.daemon=True;timer.start()
