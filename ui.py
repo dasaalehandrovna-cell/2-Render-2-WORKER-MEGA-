@@ -950,6 +950,15 @@ def mega_settings_view(status, listing=None, loading=False, page=0, folder="", t
         mc=status['megacmd'];text+=f"MEGAcmd: {'✅ сессия инициализирована' if mc.get('running') else '⚠️ не готов'} · входов: {mc.get('starts',0)}\n"
     if status.get('last_critical_ms') is not None:
         text+=f"⚡ Последняя критическая загрузка: {status['last_critical_ms']} мс\n"
+    detail=status.get('last_critical_detail') or {}
+    if detail:
+        age=detail.get('oldest_age_ms_est')
+        text+=('Последний пакет: '+escape(str(detail.get('module','')))+' · '+str(detail.get('changes',0))+' событий\n'
+               +'Подготовка: '+str(detail.get('prepare_ms',0))+' мс · загрузка: '+str(detail.get('upload_ms',0))+' мс\n')
+        if age is not None:text+='Возраст старейшего события до подтверждения (≈): '+str(age)+' мс\n'
+    if status.get('critical_retry_pending'):
+        text+='⚠️ Модулей ожидают повтора: '+str(status['critical_retry_pending'])+'\n'
+        if status.get('critical_errors'):text+='Причины: '+escape(', '.join(status['critical_errors']))+'\n'
     if status.get('restore_snapshot_pending'):text+='⏳ После ручного восстановления: снимок ожидает подтверждения MEGA.\n'
     if status.get('snapshot_running'):text+='⏳ Сейчас отправляется полный снимок.\n'
     if status.get('last_error'):text+='⚠️ Последняя ошибка: '+escape(str(status['last_error']))+'\n'

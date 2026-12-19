@@ -1643,7 +1643,7 @@ def full_data(bot,uid,p,cid):
         if s.source_event_rows(cid,'web:'+str(uid)+':'+key):return {'notice':'Операция уже принята.'}
         if routes or (hasattr(rules,'get_setting') and rules.get_setting(cid,'web_create:'+str(uid)+':'+key,'')):return routed_create(bot,rules,uid,cid,key,day,tx,routes)
         inserted,_=s.add_transaction(cid,'web:'+str(uid)+':'+key,day,tx,0)
-        if inserted:bot.MEGA.mark_dirty()
+        if inserted:bot.MEGA.mark_dirty(s.finance_id(cid),'finance')
         return {'notice':'Операция сохранена.' if inserted else 'Операция уже принята.'}
     if action=='edit':
         rec=_record(s,cid,currency,p);tx=_text_transaction(bot,p,currency,True) if 'text' in p else _tx(p,currency)

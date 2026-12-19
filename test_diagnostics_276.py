@@ -25,11 +25,11 @@ class Diagnostics276(unittest.TestCase):
              patch.object(bot,'chat_owner',return_value=555),patch.object(bot,'TG',fake):
             self.assertFalse(bot.archive_remote(555,3,'2026-11-24',Transaction(0,'ARS','',False),'tg:555:3'))
             self.assertEqual(fake.calls,[])
-    def test_poll_is_immediate_on_change_but_idle_check_15(self):
+    def test_poll_is_immediate_on_change_but_idle_check_5(self):
         with tempfile.TemporaryDirectory() as root:
             env={'MEGA_ENABLED':'1','MEGA_BACKUP_DIR_MINI_1':'safe', 'MEGA_EMAIL':'a','MEGA_PASSWORD':'b'}
             mega=MegaSnapshots(root,environ=env)
-            self.assertEqual(mega.critical_poll,15)
+            self.assertEqual(mega.critical_poll,5)
             self.assertFalse(mega.critical_wake.is_set())
             mega.mark_dirty()
             self.assertTrue(mega.critical_wake.is_set())

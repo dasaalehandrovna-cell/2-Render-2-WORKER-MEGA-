@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mini_app 2.7.112 — independent Mini App edition."""
+"""Mini_app 2.7.113 — independent Mini App edition."""
 import asyncio
 import csv
 import hashlib
@@ -2792,7 +2792,7 @@ def _finance_change(cid,old,tx=None,delete=False,expected_revision=None,new_day=
         changed=STORE.edit_transaction_by_uid(cid,old['uid'],tx,day=new_day,
                                               expected_revision=expected_revision)
     if not changed:return False
-    MEGA.mark_dirty()
+    MEGA.mark_dirty(STORE.finance_id(cid),'finance')
     # A cross-owner forwarded edit/delete stays local; a later source edit wins.
     if old['event_key'].startswith('fwd:'):
         refresh_shared_peer(cid);return True
@@ -3278,7 +3278,7 @@ def handle_edited_message(msg):
         changed=STORE.replace_message_transactions(cid,f'tg:{cid}:{mid}',txs,day=day,message_id=int(mid))
         LOG.info('FINANCE edit chat=%s msg=%s policy=%s parsed=%s changed=%s',cid,mid,finance_reason,len(txs),bool(changed))
         if changed:
-            MEGA.mark_dirty()
+            MEGA.mark_dirty(STORE.finance_id(cid),'finance')
             if kind=='private' and effective_finance_mode(cid,rules) in ('visible','compact'):
                 deferred_call('sendMessage',{'chat_id':cid,'text':'✅ Запись изменена.' if txs else 'Запись удалена: в исправленном сообщении нет суммы.'})
 
@@ -3731,10 +3731,10 @@ def _mini_telegram_input(msg):
         if human and kind=='private' and not relayed:
             state=STORE.state(cid,uid)
             if state and state.get('action')=='mini_record_change':STORE.clear_state(cid,uid)
-        token=BUSINESS_SCOPE.set((STORE,cid,STORE.finance_id(cid)))
+        finance_target=STORE.finance_id(cid);token=BUSINESS_SCOPE.set((STORE,cid,finance_target))
         try:inserted=store_message_finance(cid,f'tg:{cid}:{mid}',day,txs,mid)
         finally:BUSINESS_SCOPE.reset(token)
-        if inserted:MEGA.mark_dirty()
+        if inserted:MEGA.mark_dirty(finance_target,'finance')
     if kind in ('group','supergroup'):
         decision=('recorded' if inserted else 'duplicate' if txs else 'mode_off' if allowed and mode=='off' else 'control' if control else 'no_amount' if allowed else finance_reason)
         LOG.info('FINANCE input chat=%s msg=%s decision=%s policy=%s mode=%s parsed=%s inserted=%s',cid,mid,decision,finance_reason,mode,len(txs),inserted)
@@ -3826,7 +3826,7 @@ def _boot_diagnostic(update):
         text=render_memory.view(MEGA.transport,cache_counts={"Панели чатов":len(PANEL_UI.states),"Контексты владельцев":len(_TENANT_CONTEXTS),"Сессии Google":len(google_auto.SESSIONS)+len(google_auto.ALL_SESSIONS)+len(google_technical.SESSIONS),"Кэш папок MEGA":len(MEGA.browser_cache)})
     else:
         client=MEGA._rc.status() if MEGA._rc and MEGA.transport=='megacmd' else {}
-        text=(f'⏳ <b>Mini_app 2.7.112 — восстановление</b>\nТранспорт: {escape(MEGA.transport)}\n'
+        text=(f'⏳ <b>Mini_app 2.7.113 — восстановление</b>\nТранспорт: {escape(MEGA.transport)}\n'
               f'Состояние: {escape(str(status["state"]))}\nЭтап MEGAcmd: {escape(str(client.get("stage","—")))}\n'
               f'Время этапа: {client.get("stage_elapsed_s",0)} с\nПопыток входа: {client.get("login_attempts",0)}\n'
               f'Причина: {escape(str(status["reason"] or "—"))}\nФинансовые изменения пока не принимаются.\n'
@@ -3846,7 +3846,7 @@ class Handler(BaseHTTPRequestHandler):
     def _health(self,with_body):
         if self.path not in {'/health','/','/keepalive'}:
             self.send_error(404);return
-        body=json.dumps({'ok':True,'service':'pereprava-finance','version':'2.7.112','edition':BUILD_NAME,
+        body=json.dumps({'ok':True,'service':'pereprava-finance','version':'2.7.113','edition':BUILD_NAME,
                          'callback_performance':fast_engine.callback_stats(),'google_performance':google_menu.gs.latency_stats(),'restore_ready':BOOT_READY.is_set(),'mega_ready':bool(MEGA.enabled and BOOT_RECOVERY_STATUS['state']=='ready' and MEGA._worker and MEGA._worker.is_alive()),'mega_last_confirmed':int(max(MEGA.last_critical_ok,MEGA.last_full_uploaded)),'mega_last_error':bool(MEGA.last_snapshot_error or MEGA.setup_problem),'mega_restore_snapshot_pending':bool(MEGA.pending_restore()),'mega_setup_problem':MEGA.setup_problem,'recovery_state':BOOT_RECOVERY_STATUS['state'],
                          'recovery_attempt':BOOT_RECOVERY_STATUS['attempt'],'recovery_reason':BOOT_RECOVERY_STATUS['reason'],
                          'recovery_retry_seconds':BOOT_RECOVERY_STATUS['retry_seconds'],
@@ -3914,7 +3914,7 @@ def notify_owner_ready_once():
     now=datetime.now(TZ).strftime('%Y-%m-%d %H:%M:%S %Z')
     commit=escape((os.getenv('RENDER_GIT_COMMIT') or '').strip()[:12] or '—')
     notice=(f'✅ <b>Бот запущен</b>\n'
-            f'🤖 {BUILD_NAME} · Mini_app 2.7.112\n'
+            f'🤖 {BUILD_NAME} · Mini_app 2.7.113\n'
             f'🧩 Интерфейс: {EDITION_DESCRIPTION}\n'
             f'🌐 Webhook: зарегистрирован\n'
             f'🕒 Старт: {now}\n'
