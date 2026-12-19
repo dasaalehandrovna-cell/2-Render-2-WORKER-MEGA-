@@ -129,6 +129,11 @@ class MegaSnapshots:
         self._critical_hint_lock = threading.Lock()
         # Free Render: bounded critical concurrency, fast follow-up after commit.
         self._critical_slots = 3
+        # Two lower-priority uploads at most, and only one UI upload.
+        # A new finance commit has a reserved slot even under forwarding/UI load.
+        self._archive_quiet_seconds=20
+        self._last_critical_activity=time.monotonic()
+        self._archive_snapshot_stamp=''
         self._critical_priority_cursor = 0
         self.critical_failures = 0
         self.last_critical_ok = 0.0
@@ -204,6 +209,7 @@ class MegaSnapshots:
 
     def mark_dirty(self,chat_id=None,module='finance'):
         if self.enabled:
+            self._last_critical_activity=time.monotonic()
             if type(chat_id) is int and chat_id and module in ('finance','forwarding','ui'):
                 # Cheap address hint after a known commit; legacy callers still
                 # trigger the full recovery scan and cannot lose their events.
@@ -355,13 +361,15 @@ class MegaSnapshots:
             self.setup_problem=('MEGACMD_INIT_' if self.transport=='megacmd' else 'RCLONE_INIT_')+type(exc).__name__.upper()
             LOG.error('MEGA backup initialization failed (%s): check official rclone installation', type(exc).__name__)
             return False
+        # Establish the housekeeping worker before any production snapshot can
+        # finish so snapshot completion always delegates archiving.
+        self._archive_worker = threading.Thread(target=self._archive_critical_loop, daemon=True, name='mega-lowpriority-archive')
+        self._archive_worker.start()
         self._worker = threading.Thread(target=self._loop, daemon=True, name='mega-finance-snapshots')
         self._worker.start()
         self.critical_worker = threading.Thread(target=self._critical_loop, daemon=True,
                                                 name='mega-critical-events')
         self.critical_worker.start()
-        self._archive_worker = threading.Thread(target=self._archive_critical_loop, daemon=True, name='mega-lowpriority-archive')
-        self._archive_worker.start()
         LOG.info('MEGA critical cumulative journal enabled (event-triggered, idle_check=%ss, path=%s/finance_2_6/critical_v2)',
                  self.critical_poll, self.remote_dir)
         LOG.info('MEGA finance snapshots worker enabled (dir=%s, env=%s, priority_lane=independent, periodic=%ss)',
@@ -525,7 +533,13 @@ class MegaSnapshots:
                     db.execute('DELETE FROM critical_events WHERE id<=?',(checkpoint,))
             except sqlite3.Error:LOG.warning('Critical history prune deferred for %s/%s',chat,module)
         self.critical_wake.set()
-        self._archive_previous_snapshots(stamp)
+        # Production snapshot completion does not wait on remote housekeeping.
+        if self._archive_worker is not None and self._archive_worker.is_alive():
+            self._archive_snapshot_stamp=stamp
+            self._archive_request.set()
+        else:
+            # Explicit maintenance/tests without background workers.
+            self._archive_previous_snapshots(stamp)
         return uploaded
 
     def base_checkpoint(self,key):
@@ -569,7 +583,7 @@ class MegaSnapshots:
             self.last_critical_ms=int((time.monotonic()-started)*1000)
             LOG.info('MEGA critical file acknowledged in %d ms (transport=%s)',self.last_critical_ms,self.transport)
 
-    def _archive_previous_snapshots(self,latest):
+    def _archive_previous_snapshots(self,latest,*,background=False):
         """Move previous complete timestamped snapshots into archive/.
 
         Failures are best-effort; no existing snapshot is deleted. The latest
@@ -584,15 +598,18 @@ class MegaSnapshots:
                  if re.fullmatch(r'\d{8}T\d{6}Z_[0-9a-f]{8}/?',x.strip())
                  and x.strip('/')[:16]<latest[:16]]
             # Limit work per scheduled pass; older folders are reconciled later.
-            for stamp in sorted(old)[:8]:
+            for stamp in sorted(old)[:1 if background else 8]:
+                if background and not self._archive_idle():return False
                 try:
                     self._upload([self.rclone,'--ask-password=false','--transfers=1',
                         '--checkers=1','moveto',f'{root}/{stamp}',f'{root}/archive/{stamp}'])
                 except (MegaUploadError,OSError) as exc:
                     LOG.warning('MEGA archive move deferred (%s)',type(exc).__name__)
-                    break
+                    return False
+            return len(old)<=1 if background else True
         except (OSError,subprocess.SubprocessError):
             LOG.warning('MEGA archive listing temporarily unavailable; snapshots preserved')
+            return False
 
     def list_remote_files(self, limit=300, force=False):
         """List just the current folder. Cache repeat visits; no global tree walk.
@@ -853,10 +870,10 @@ class MegaSnapshots:
             priority={'finance':0,'forwarding':1,'ui':2}
             self._critical_priority_cursor=(self._critical_priority_cursor+1)%4
             if self._critical_priority_cursor==0:
-                priority={'forwarding':0,'ui':1,'finance':2}
+                priority={'ui':0,'forwarding':1,'finance':2}
             with self._critical_hint_lock:
+                self._critical_hints.intersection_update((p.parent.name,p.stem) for p in sources)
                 hints=set(self._critical_hints)
-                self._critical_hints.clear()
             selected.sort(key=lambda p:(priority[p.stem],(p.parent.name,p.stem) not in hints))
         selected=selected[:max_batches]
         total=0;error=None
@@ -870,6 +887,9 @@ class MegaSnapshots:
             failures,deadline=self._critical_retry.get(source,(0,0))
             if time.monotonic()<deadline:continue
             if len(self._critical_running)>=self._critical_slots or not capacity_available():break
+            current=tuple(self._critical_running)
+            if source.stem!='finance' and sum(p.stem!='finance' for p in current)>=self._critical_slots-1:continue
+            if source.stem=='ui' and any(p.stem=='ui' for p in current):continue
             # Check the indexed cursor before launching even an idle worker.
             key=(source.parent.name,source.stem);base=self.base_checkpoint(key)
             if base is not None:
@@ -880,9 +900,13 @@ class MegaSnapshots:
                         # A full snapshot may already have covered a failed
                         # batch; no remaining upload and no stale error.
                         self._critical_retry.pop(source,None);self._critical_errors.pop(source,None)
+                        # Remove only a hint observed by this scan. A later commit
+                        # also sets critical_wake, and indexed fallback remains.
+                        with self._critical_hint_lock:self._critical_hints.discard(key)
                         continue
                 except sqlite3.Error:continue
             self._critical_running.add(source)
+            with self._critical_hint_lock:self._critical_hints.discard(key)
             def work(source=source,failures=failures):
                 followup=False;key=(source.parent.name,source.stem)
                 before_base=self.base_checkpoint(key)
@@ -938,8 +962,9 @@ class MegaSnapshots:
         if self._published_seq.get(key,checkpoint)>=end_seq:return 0
         if checkpoint!=self.base_checkpoint(key):return 0
         previous=max(checkpoint,int(self._published_seq.get(key,checkpoint)))
-        # recorded_at uses SQLite UTC CURRENT_TIMESTAMP (second resolution).
-        # This is an estimated age, not a precise end-to-end stopwatch.
+        # New trigger timestamps have millisecond resolution. Old/restored rows
+        # can still have second resolution. This measures SQL event age, not
+        # Telegram ingress or exact COMMIT time.
         oldest=next((x[5] for x in raw if int(x[0])>previous),None)
         oldest_ts=None
         if oldest:
@@ -975,11 +1000,12 @@ class MegaSnapshots:
             upload_ms=int((time.monotonic()-upload_start)*1000)
         new_events=max(0,end_seq-max(checkpoint,int(self._published_seq.get(key,checkpoint))))
         self._published_seq[key]=end_seq
+        self._last_critical_activity=time.monotonic()
         detail={'chat':chatname,'module':source.stem,'through_seq':end_seq,'changes':new_events,
                 'bytes':compressed_bytes,'prepare_ms':int((upload_start-started)*1000),
                 'compress_ms':compress_ms,'upload_ms':upload_ms,
                 'worker_total_ms':int((time.monotonic()-started)*1000),
-                'queue_age_ms_est':queue_age_ms,
+                'queue_age_ms_est':queue_age_ms,'age_precision_ms':1 if oldest and '.' in oldest else 1000,
                 'oldest_age_ms_est':max(0,int((time.time()-oldest_ts)*1000)) if oldest_ts is not None else None}
         self.last_critical_detail=detail
         # Existing owner-only diagnostic menu (NORMAL / SMART / FULL)
@@ -987,9 +1013,12 @@ class MegaSnapshots:
         from mini_diag import sample
         sample('mega_critical_upload',detail['upload_ms'])
         sample('mega_critical_prepare',detail['prepare_ms'])
-        if detail['oldest_age_ms_est'] is not None:sample('mega_critical_age_est',detail['oldest_age_ms_est'])
-        LOG.info('MEGA critical confirmed chat=%s module=%s through_seq=%d changes=%d bytes=%d prepare_ms=%d compress_ms=%d upload_ms=%d worker_total_ms=%d queue_age_ms_est=%s oldest_age_ms_est=%s',
-                 *[detail[k] for k in ('chat','module','through_seq','changes','bytes','prepare_ms','compress_ms','upload_ms','worker_total_ms','queue_age_ms_est','oldest_age_ms_est')])
+        if detail['oldest_age_ms_est'] is not None:
+            sample('mega_critical_age_est',detail['oldest_age_ms_est'])
+            sample('mega_critical_'+source.stem+'_age_est',detail['oldest_age_ms_est'])
+        if queue_age_ms is not None:sample('mega_critical_queue_est',queue_age_ms)
+        LOG.info('MEGA critical confirmed chat=%s module=%s through_seq=%d changes=%d bytes=%d prepare_ms=%d compress_ms=%d upload_ms=%d worker_total_ms=%d queue_age_ms_est=%s oldest_age_ms_est=%s age_precision_ms=%s',
+                 *[detail[k] for k in ('chat','module','through_seq','changes','bytes','prepare_ms','compress_ms','upload_ms','worker_total_ms','queue_age_ms_est','oldest_age_ms_est','age_precision_ms')])
         self._archive_modules.add(key)
         if len(raw)>=1000 and not self.snapshot_running and not self.urgent_snapshot.is_set():
             self.snapshot_now(reason='critical_compaction')
@@ -998,53 +1027,65 @@ class MegaSnapshots:
         # newly acknowledged changes in the log/status, not the whole tail.
         return new_events
 
+    def _archive_idle(self):
+        return (not self._critical_running and not self._critical_retry and
+                not self.snapshot_running and not self.critical_wake.is_set() and
+                time.monotonic()-self._last_critical_activity>=self._archive_quiet_seconds)
+
     def _archive_critical_loop(self):
-        """Low-priority remote housekeeping, never on the critical-upload path."""
+        """Move old files only after a quiet period; one move per pass."""
         while not self.stop.is_set():
             self._archive_request.wait(10)
             self._archive_request.clear()
-            # Housekeeping is optional and must not consume upload slots or
-            # remote requests while urgent packages are in flight/backoff.
-            if self._critical_running or self._critical_retry or self.snapshot_running:continue
+            if self.stop.is_set():break
+            if not self._archive_idle():continue
+            stamp=self._archive_snapshot_stamp
+            if stamp:
+                if self._archive_previous_snapshots(stamp,background=True) and self._archive_snapshot_stamp==stamp:
+                    self._archive_snapshot_stamp=''
+                # A single in-flight remote move cannot be preempted. Recheck
+                # on next pass, without spinning/crowding the critical stream.
+                continue
             for chat,module in tuple(self._archive_modules):
-                if self._critical_running or self._critical_retry or self.snapshot_running:break
+                if not self._archive_idle():break
                 active=f'finance24:{self.remote_dir}/finance_2_6/critical_v2/{chat}/{module}/active'
                 try:
                     listing=self._run_rclone([self.rclone,'lsf','--files-only',active],
                         env=self._rclone_env,capture_output=True,text=True,timeout=self.timeout,check=True)
-                    entries=[s.strip() for s in listing.stdout.splitlines() if re.fullmatch(
-                        r'\d{8}T\d{6}Z_seq\d{12}_[0-9a-f]{8}\.json\.gz',s.strip())]
+                    entries=[x.strip() for x in listing.stdout.splitlines() if re.fullmatch(
+                        r'\d{8}T\d{6}Z_seq\d{12}_[0-9a-f]{8}\.json\.gz',x.strip())]
                     if len(entries)<2:
                         self._archive_modules.discard((chat,module));continue
                     latest=max(entries,key=lambda n:(int(re.search(r'_seq(\d{12})_',n).group(1)),n))
-                    # Bounded cleanup. Never overwrite/delete the newest active journal.
-                    for old in [n for n in entries if n!=latest][:5]:
-                        archive=active.removesuffix('/active')+'/archive/'+old
-                        self._run_rclone([self.rclone,'--ask-password=false','--retries=1',
-                                        'moveto',active+'/'+old,archive],env=self._rclone_env,
-                                       stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,
-                                       timeout=self.timeout,check=True)
-                    self._archive_request.set() # Finish remaining old versions later.
+                    if not self._archive_idle():break
+                    old=next(n for n in entries if n!=latest)
+                    archive=active.removesuffix('/active')+'/archive/'+old
+                    self._run_rclone([self.rclone,'--ask-password=false','--retries=1',
+                                    'moveto',active+'/'+old,archive],env=self._rclone_env,
+                                   stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,
+                                   timeout=self.timeout,check=True)
+                    break
                 except (OSError,subprocess.SubprocessError) as exc:
                     LOG.warning('Critical archive housekeeping deferred for %s/%s (%s)',
                                 chat,module,type(exc).__name__)
-                    self._archive_modules.discard((chat,module))
+                    break
 
     def critical_status(self):
         """Status on request only; never counts rows on a normal Telegram event."""
-        pending=0
+        pending=0;module_pending={k:0 for k in ('finance','forwarding','ui')}
         for path in self.data_dir.glob('chat_*/*.sqlite3'):
             if path.name not in ('finance.sqlite3','forwarding.sqlite3','ui.sqlite3'):
                 continue
             try:
                 with sqlite3.connect(str(path),timeout=1) as db:
                     if db.execute("SELECT 1 FROM sqlite_master WHERE name='critical_events'").fetchone():
-                        pending+=db.execute('SELECT COUNT(*) FROM critical_events WHERE id>?',
+                        count=db.execute('SELECT COUNT(*) FROM critical_events WHERE id>?',
                             (max(self.base_checkpoint((path.parent.name,path.stem)) or 0,
                                  self._published_seq.get((path.parent.name,path.stem),0)),)).fetchone()[0]
+                        pending+=count;module_pending[path.stem]+=count
             except sqlite3.Error:
                 pass
-        return {'enabled': self.enabled, 'active': bool(self._worker and self._worker.is_alive()), 'pending': pending,
+        return {'enabled': self.enabled, 'active': bool(self._worker and self._worker.is_alive()), 'pending': pending, 'module_pending':module_pending,
                 'last_uploaded': int(self.last_critical_ok), 'failures': sum(v[0] for v in self._critical_retry.copy().values()),
                 'full_last': int(self.last_full_uploaded),
                 'last_error': self.last_snapshot_error,

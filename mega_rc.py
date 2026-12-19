@@ -116,7 +116,7 @@ class RcloneRC:
         proc = self._process
         return {'running': bool(proc is not None and proc.poll() is None),'starts':self.starts}
 
-    def call(self, method, params, timeout, *, job=False):
+    def call(self, method, params, timeout, *, job=False, fast_ack=False):
         start=time.monotonic()
         session=self.ensure_started()
         try:
@@ -126,7 +126,8 @@ class RcloneRC:
             result=self._request(session,method,dict(params,_async=True),min(10,timeout))
             jobid=result['jobid']; execution=result.get('executeId')
             try:
-                delay=0.15
+                delay=0.06 if fast_ack else 0.15
+                max_delay=0.15 if fast_ack else 0.75
                 while time.monotonic()<deadline:
                     status=self._request(session,'job/status',{'jobid':jobid},min(5,max(0.1,deadline-time.monotonic())))
                     if execution and status.get('executeId')!=execution:
@@ -136,7 +137,7 @@ class RcloneRC:
                             raise subprocess.CalledProcessError(1,['rclone-rc',method],stderr=str(status.get('error','')).encode())
                         return status.get('output') or {}
                     time.sleep(min(delay,max(0,deadline-time.monotonic())))
-                    delay=min(0.75,delay*1.5)
+                    delay=min(max_delay,delay*1.5)
                 raise subprocess.TimeoutExpired(['rclone-rc',method],timeout)
             except (OSError, http.client.HTTPException, ValueError, subprocess.TimeoutExpired):
                 # Cancellation is best effort; NEVER acknowledge a job without a
@@ -162,8 +163,11 @@ class RcloneRC:
 
     def _copy_file(self,src,dst,timeout,move=False):
         sf,sr=self._split(src); df,dr=self._split(dst)
+        # Fast checks query the local RCD job registry, not MEGA. Keep the
+        # original job completion, timeout, cancellation and execution-ID checks.
+        fast_ack=not move and sf=='/' and df=='finance24:' and '/critical_v2/' in dr
         return self.call('operations/movefile' if move else 'operations/copyfile',
-                         {'srcFs':sf,'srcRemote':sr,'dstFs':df,'dstRemote':dr},timeout,job=True)
+                         {'srcFs':sf,'srcRemote':sr,'dstFs':df,'dstRemote':dr},timeout,job=True,fast_ack=fast_ack)
 
     @staticmethod
     def _relative_listing(obj, remote, *, recurse):

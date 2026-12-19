@@ -3,13 +3,14 @@
 Daily aggregates avoid rescanning all transactions for day views.
 """
 import re
+import logging
 import sqlite3
 import uuid
 import threading
 import time
 from contextvars import ContextVar
 from contextlib import contextmanager, closing
-from critical_sql import install as install_critical, prepare_ui, prepare_history
+from critical_sql import install as install_critical, prepare_ui, prepare_history, BUSINESS_TABLES
 from google_live import install as install_google_live
 from google_technical import install as install_google_technical
 from datetime import date
@@ -22,17 +23,31 @@ SHARED_DISPLAY_FIELDS=frozenset(('operation_style','operation_single_line','oper
 
 from mini_diag import MeasuredConnection, sample
 
+_FINANCE_DML=re.compile(r'(?:INSERT(?: OR \w+)? INTO|REPLACE INTO|UPDATE(?: OR \w+)?|DELETE FROM)\s+(?:'+ '|'.join(t.upper() for t in BUSINESS_TABLES['finance'])+r')\b')
+
 class ScopedConnection(MeasuredConnection):
+    critical_notify=None
+    _critical_pending=False
     google_wake=False
     _google_pending=False
     def _wake_committed(self):
+        if self.critical_notify and self._critical_pending and not self.in_transaction:
+            self._critical_pending=False
+            try:self.critical_notify()
+            except Exception as exc:
+                # Commit already succeeded; the idle SQL recovery scan still sees the rows.
+                logging.getLogger('finance26.mega').warning('MEGA commit signal failed type=%s',type(exc).__name__)
         if self.google_wake and self._google_pending and not self.in_transaction:
             self._google_pending=False
             from google_auto import wake
             wake()
     def _after(self,sql,cur):
+        cmd=sql.lstrip().upper()
+        if self.critical_notify:
+            if cmd.startswith('ROLLBACK') and not cmd.startswith('ROLLBACK TO'):self._critical_pending=False
+            elif cur.rowcount>0 and _FINANCE_DML.match(cmd):self._critical_pending=True
+            self._wake_committed()
         if self.google_wake:
-            cmd=sql.lstrip().upper()
             if cmd.startswith(('SELECT','PRAGMA','EXPLAIN')):return cur
             if cmd.startswith('ROLLBACK'):self._google_pending=False
             elif cur.rowcount>0 and re.match(r'(?:INSERT(?: OR \w+)? INTO|REPLACE INTO|UPDATE(?: OR \w+)?|DELETE FROM)\s+(?:LEDGER|CATEGORIES|RESERVE_ENTRIES|RESERVE_MODES|FINANCE_CURRENCIES)\b',cmd):self._google_pending=True
@@ -41,10 +56,10 @@ class ScopedConnection(MeasuredConnection):
     def execute(self,sql,parameters=(),/):return self._after(sql,super().execute(sql,parameters))
     def executemany(self,sql,parameters,/):return self._after(sql,super().executemany(sql,parameters))
     def commit(self):super().commit();self._wake_committed()
-    def rollback(self):super().rollback();self._google_pending=False
+    def rollback(self):super().rollback();self._google_pending=False;self._critical_pending=False
     def __exit__(self,*args):
         result=super().__exit__(*args)
-        if args[0] is not None:self._google_pending=False
+        if args[0] is not None:self._google_pending=False;self._critical_pending=False
         else:self._wake_committed()
         return result
 
@@ -54,6 +69,7 @@ class Storage:
         self.scope_resolver=None
         self.primary_resolver=None
         self._physical=None
+        self.on_critical_commit=None
         self._ready = set()
         self._boot_locks = {}  # Per-file bootstrap only; never used by normal SQL requests.
 
@@ -68,6 +84,7 @@ class Storage:
         if self._physical is None:
             raw=Storage(self.root)
             raw._ready=self._ready;raw._boot_locks=self._boot_locks
+            raw.on_critical_commit=lambda cid,module:self.on_critical_commit(cid,module) if self.on_critical_commit else None
             self._physical=raw
         return self._physical
 
@@ -117,6 +134,8 @@ class Storage:
                     db.execute('ATTACH DATABASE ? AS sharedprefs',(self._file(pref,'ui').resolve().as_uri()+'?mode=ro',))
                     db.shared_preferences=True
             db.google_wake=module=='finance'
+            if module=='finance' and self.on_critical_commit:
+                db.critical_notify=lambda:self.on_critical_commit(cid,module)
             return db
         except Exception:
             db.close()

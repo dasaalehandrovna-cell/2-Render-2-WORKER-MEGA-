@@ -120,10 +120,22 @@ def install(db, module):
             ('ad', 'DELETE', 'OLD', ''),
         ):
             name = _ident(f'crit_{table}_{suffix}')
-            body = (f"INSERT INTO critical_events(table_name,action,key_json,row_json) VALUES ("
-                    f"'{table}','{event}',{object_sql(prefix, pks)},{object_sql(prefix, all_cols)});")
-            db.execute(f'CREATE TRIGGER IF NOT EXISTS {name} AFTER {event} ON {_ident(table)}'
-                       f'{when} BEGIN {body} END')
+            # Explicit timestamp for new events, without changing table or envelope layout.
+            # Old rows stay byte-for-byte unchanged; atomically replace old triggers.
+            body = (f"INSERT INTO critical_events(table_name,action,key_json,row_json,recorded_at) VALUES ("
+                    f"'{table}','{event}',{object_sql(prefix, pks)},{object_sql(prefix, all_cols)},"
+                    "strftime('%Y-%m-%d %H:%M:%f','now'));")
+            existing=db.execute("SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?",(f'crit_{table}_{suffix}',)).fetchone()
+            if existing and "strftime('%Y-%m-%d %H:%M:%f','now')" in existing[0]:continue
+            db.execute('SAVEPOINT critical_trigger_upgrade')
+            try:
+                db.execute(f'DROP TRIGGER IF EXISTS {name}')
+                db.execute(f'CREATE TRIGGER {name} AFTER {event} ON {_ident(table)}'
+                           f'{when} BEGIN {body} END')
+                db.execute('RELEASE critical_trigger_upgrade')
+            except Exception:
+                db.execute('ROLLBACK TO critical_trigger_upgrade')
+                db.execute('RELEASE critical_trigger_upgrade');raise
 
 
 def pending(db, limit=100):

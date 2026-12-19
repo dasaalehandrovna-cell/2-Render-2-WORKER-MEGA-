@@ -951,8 +951,15 @@ def mega_settings_view(status, listing=None, loading=False, page=0, folder="", t
     if status.get('last_critical_ms') is not None:
         text+=f"⚡ Последняя критическая загрузка: {status['last_critical_ms']} мс\n"
     detail=status.get('last_critical_detail') or {}
+    module_pending=status.get('module_pending')
+    if module_pending is not None:
+        text+=('Локально, ожидают MEGA: финансы '+str(module_pending.get('finance',0))
+               +' · пересылка '+str(module_pending.get('forwarding',0))
+               +' · интерфейс '+str(module_pending.get('ui',0))+'\n')
     if detail:
         age=detail.get('oldest_age_ms_est')
+        text+=('Подтверждено MEGA: '+escape(str(detail.get('module','')))
+               +' · seq '+str(detail.get('through_seq',0))+'\n')
         text+=('Последний пакет: '+escape(str(detail.get('module','')))+' · '+str(detail.get('changes',0))+' событий\n'
                +'Подготовка: '+str(detail.get('prepare_ms',0))+' мс · загрузка: '+str(detail.get('upload_ms',0))+' мс\n')
         if age is not None:text+='Возраст старейшего события до подтверждения (≈): '+str(age)+' мс\n'

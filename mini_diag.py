@@ -7,8 +7,8 @@ LOG=logging.getLogger('finance23.diagnostic')
 BASE=os.getenv('DIAG_MODE','SMART').upper()
 if BASE not in ('NORMAL','SMART'):BASE='SMART'
 STATE=(BASE,0.0)
-SAMPLES={k:deque(maxlen=256) for k in ('api','sql','commit','connect','google','mega','worker','mega_critical_upload','mega_critical_prepare','mega_critical_age_est')}
-THRESHOLDS={'api':500,'sql':50,'commit':50,'connect':20,'google':1000,'mega':3000,'worker':1000,'mega_critical_upload':3000,'mega_critical_prepare':500,'mega_critical_age_est':5000}
+SAMPLES={k:deque(maxlen=256) for k in ('api','sql','commit','connect','google','mega','worker','mega_critical_upload','mega_critical_prepare','mega_critical_age_est','mega_critical_finance_age_est','mega_critical_forwarding_age_est','mega_critical_ui_age_est','mega_critical_queue_est')}
+THRESHOLDS={'api':500,'sql':50,'commit':50,'connect':20,'google':1000,'mega':3000,'worker':1000,'mega_critical_upload':3000,'mega_critical_prepare':500,'mega_critical_age_est':5000,'mega_critical_finance_age_est':3000,'mega_critical_forwarding_age_est':5000,'mega_critical_ui_age_est':5000,'mega_critical_queue_est':1000}
 RATE=(0,0)
 TRACE=ContextVar('mini_diag_trace',default=False)
 
